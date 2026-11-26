@@ -1,0 +1,566 @@
+package controllers
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"net/http"
+	"sort"
+	"strings"
+
+	"superspace/rest-api-go/models"
+	"superspace/rest-api-go/utils"
+)
+
+type AksesMenuController struct {
+	App *models.AppContext
+}
+
+func NewAksesMenuController(app *models.AppContext) *AksesMenuController {
+	return &AksesMenuController{App: app}
+}
+
+type aksesMenuDefinition struct {
+	Key          string
+	Label        string
+	Group        string
+	Sort         int
+	AllowedRoles []string
+}
+
+func aksesMenuTableHasColumn(ctx context.Context, db *sql.DB, tableName, columnName string) bool {
+	var total int
+	err := db.QueryRowContext(ctx, `
+		SELECT COUNT(*)
+		FROM information_schema.COLUMNS
+		WHERE TABLE_SCHEMA = DATABASE()
+		  AND TABLE_NAME = ?
+		  AND COLUMN_NAME = ?
+	`, tableName, columnName).Scan(&total)
+	return err == nil && total > 0
+}
+
+func aksesMenuTableHasIndex(ctx context.Context, db *sql.DB, tableName, indexName string) bool {
+	var total int
+	err := db.QueryRowContext(ctx, `
+		SELECT COUNT(*)
+		FROM information_schema.STATISTICS
+		WHERE TABLE_SCHEMA = DATABASE()
+		  AND TABLE_NAME = ?
+		  AND INDEX_NAME = ?
+	`, tableName, indexName).Scan(&total)
+	return err == nil && total > 0
+}
+
+func aksesMenuEnsureSchema(ctx context.Context, db *sql.DB, perusahaan string) {
+	_, _ = db.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS tb_akses_menu (
+			id_akses_menu INT AUTO_INCREMENT PRIMARY KEY,
+			perusahaan VARCHAR(100) NOT NULL DEFAULT '',
+			level VARCHAR(100) NOT NULL,
+			access_key VARCHAR(150) NOT NULL,
+			is_allowed TINYINT(1) NOT NULL DEFAULT 0,
+			na CHAR(1) NOT NULL DEFAULT '0',
+			created_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP,
+			updated_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+			UNIQUE KEY uniq_company_level_access (perusahaan, level, access_key)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+	`)
+	if !aksesMenuTableHasColumn(ctx, db, "tb_akses_menu", "perusahaan") {
+		_, _ = db.ExecContext(ctx, `ALTER TABLE tb_akses_menu ADD COLUMN perusahaan VARCHAR(100) NOT NULL DEFAULT '' AFTER id_akses_menu`)
+	}
+	if aksesMenuTableHasIndex(ctx, db, "tb_akses_menu", "uniq_level_access") {
+		_, _ = db.ExecContext(ctx, `ALTER TABLE tb_akses_menu DROP INDEX uniq_level_access`)
+	}
+	if !aksesMenuTableHasIndex(ctx, db, "tb_akses_menu", "uniq_company_level_access") {
+		_, _ = db.ExecContext(ctx, `ALTER TABLE tb_akses_menu ADD UNIQUE KEY uniq_company_level_access (perusahaan, level, access_key)`)
+	}
+	if strings.TrimSpace(perusahaan) != "" {
+		_, _ = db.ExecContext(ctx, `UPDATE tb_akses_menu SET perusahaan = ? WHERE COALESCE(perusahaan,'') = ''`, strings.TrimSpace(perusahaan))
+	}
+}
+
+func aksesMenuKnownRoles(ctx context.Context, db *sql.DB, perusahaan string) []string {
+	userLevelSeedDefaults(ctx, db, perusahaan)
+	rows, err := db.QueryContext(ctx, `
+		SELECT COALESCE(kode_level,'')
+		FROM tb_user_level
+		WHERE na = '0' AND perusahaan = ?
+		ORDER BY urutan ASC, nama_level ASC
+	`, strings.TrimSpace(perusahaan))
+	if err != nil {
+		return []string{}
+	}
+	defer rows.Close()
+	roles := make([]string, 0)
+	for rows.Next() {
+		var code string
+		if err := rows.Scan(&code); err != nil {
+			continue
+		}
+		code = utils.NormalizeRole(code)
+		if code == "" {
+			continue
+		}
+		roles = append(roles, code)
+	}
+	return roles
+}
+
+func rolesSet(items []string) map[string]bool {
+	result := map[string]bool{}
+	for _, item := range items {
+		key := utils.NormalizeRole(item)
+		if key == "" {
+			continue
+		}
+		result[key] = true
+	}
+	return result
+}
+
+func aksesMenuDefinitions() []aksesMenuDefinition {
+	allInternal := []string{
+		"superuser", "admin", "admin_pusat", "admin_cabang", "marketing", "marketing_soho", "account_manager",
+		"teknisi", "manager_operasional", "manager_cabang", "finance_pusat", "finance_cabang", "direktur_finance",
+		"branch_manager", "direktur_operasional", "direkturoperasional", "noc",
+	}
+	manageUsers := []string{"superuser", "admin"}
+	managePaymentGateway := []string{"superuser", "admin", "finance_pusat", "direktur_finance"}
+	managePackages := []string{"superuser", "admin", "finance_pusat", "finance_cabang", "direktur_finance", "branch_manager", "direktur_operasional", "direkturoperasional"}
+	manageAddons := []string{"superuser", "admin", "finance_pusat", "finance_cabang", "direktur_finance", "branch_manager", "direktur_operasional", "direkturoperasional"}
+	manageNetwork := []string{"superuser", "admin", "teknisi", "branch_manager", "manager_cabang", "direkturoperasional", "direktur_operasional", "noc"}
+	manageMessaging := []string{"superuser", "admin", "marketing", "branch_manager", "direktur_operasional", "direkturoperasional"}
+	manageFinance := []string{"superuser", "admin", "finance_pusat", "finance_cabang", "direktur_finance", "branch_manager", "manager_cabang"}
+	manageSalesOps := []string{"superuser", "admin", "marketing", "teknisi", "branch_manager", "manager_cabang", "direkturoperasional", "direktur_operasional", "noc"}
+	inputSoRoles := []string{"superuser", "admin", "marketing"}
+	ticketAddRoles := []string{"superuser", "admin", "marketing", "manager_operasional", "manager_cabang", "finance_pusat", "finance_cabang", "direktur_finance", "branch_manager", "direktur_operasional", "direkturoperasional", "noc"}
+	ticketProcessRoles := []string{"superuser", "admin", "manager_operasional", "branch_manager", "direktur_operasional", "direkturoperasional", "noc", "teknisi"}
+	ticketCloseRoles := []string{"superuser", "admin", "manager_operasional", "branch_manager", "direktur_operasional", "direkturoperasional", "noc", "teknisi"}
+	ticketApproveRoles := []string{"superuser", "admin", "manager_operasional", "branch_manager", "direktur_operasional", "direkturoperasional", "noc"}
+	workOrderProcessRoles := []string{"superuser", "admin", "direkturoperasional", "direktur_operasional", "manager_operasional", "noc", "teknisi"}
+	workOrderActivateRoles := []string{"superuser", "admin", "direkturoperasional", "direktur_operasional", "noc"}
+	workOrderPushOltRoles := []string{"superuser", "admin", "direkturoperasional", "direktur_operasional", "noc"}
+	workOrderSubmitEvidenRoles := []string{"teknisi", "superuser", "admin", "direkturoperasional", "direktur_operasional", "noc"}
+	workOrderApproveRoles := []string{"superuser", "admin", "direkturoperasional", "direktur_operasional", "manager_operasional", "noc"}
+
+	return []aksesMenuDefinition{
+		{Key: "capability.read_internal", Label: "Backend Internal Read", Group: "Backend Capability", AllowedRoles: allInternal, Sort: 10},
+		{Key: "capability.manage_users", Label: "Backend Kelola Pengguna", Group: "Backend Capability", AllowedRoles: manageUsers, Sort: 20},
+		{Key: "capability.manage_payment_gateway", Label: "Backend Payment Gateway", Group: "Backend Capability", AllowedRoles: managePaymentGateway, Sort: 30},
+		{Key: "capability.manage_packages", Label: "Backend Kelola Paket", Group: "Backend Capability", AllowedRoles: managePackages, Sort: 40},
+		{Key: "capability.manage_addons", Label: "Backend Kelola Add On", Group: "Backend Capability", AllowedRoles: manageAddons, Sort: 50},
+		{Key: "capability.manage_network", Label: "Backend Kelola Network", Group: "Backend Capability", AllowedRoles: manageNetwork, Sort: 60},
+		{Key: "capability.manage_messaging", Label: "Backend Kelola Messaging", Group: "Backend Capability", AllowedRoles: manageMessaging, Sort: 70},
+		{Key: "capability.manage_finance", Label: "Backend Kelola Finance", Group: "Backend Capability", AllowedRoles: manageFinance, Sort: 80},
+		{Key: "capability.manage_sales_ops", Label: "Backend Kelola Sales Ops", Group: "Backend Capability", AllowedRoles: manageSalesOps, Sort: 90},
+		{Key: "page.dashboard-monitoring", Label: "Dashboard Monitoring Harian", Group: "Menu Umum", AllowedRoles: manageSalesOps, Sort: 95},
+		{Key: "page.dashboard", Label: "Dashboard Finance", Group: "Menu Umum", AllowedRoles: manageFinance, Sort: 100},
+		{Key: "page.users", Label: "Data Pengguna", Group: "Menu Pengaturan", AllowedRoles: manageUsers, Sort: 110},
+		{Key: "page.marketing-group", Label: "Group Marketing", Group: "Menu Pengaturan", AllowedRoles: manageUsers, Sort: 115},
+		{Key: "page.kpi-target", Label: "Target KPI", Group: "Menu Pengaturan", AllowedRoles: manageUsers, Sort: 116},
+		{Key: "page.user-level", Label: "Level User", Group: "Menu Pengaturan", AllowedRoles: manageUsers, Sort: 120},
+		{Key: "page.akses-menu", Label: "Petakan Hak Akses", Group: "Menu Pengaturan", AllowedRoles: manageUsers, Sort: 130},
+		{Key: "page.scope-map", Label: "Petakan Scope Data", Group: "Menu Pengaturan", AllowedRoles: manageUsers, Sort: 140},
+		{Key: "page.payment-gate", Label: "Payment Gateway", Group: "Menu Pengaturan", AllowedRoles: managePaymentGateway, Sort: 150},
+		{Key: "action.payment-gate.edit", Label: "Aksi Edit Payment Gateway", Group: "Tombol Aksi", AllowedRoles: managePaymentGateway, Sort: 149},
+		{Key: "page.paket", Label: "Paket Internet", Group: "Menu Layanan", AllowedRoles: managePackages, Sort: 200},
+		{Key: "page.add-on", Label: "Add On", Group: "Menu Layanan", AllowedRoles: manageAddons, Sort: 210},
+		{Key: "page.custom-pesan", Label: "Broadcast Pesan", Group: "Menu Layanan", AllowedRoles: manageMessaging, Sort: 220},
+		{Key: "page.tiket-baru", Label: "WO Baru", Group: "Menu Layanan Tiket", AllowedRoles: allInternal, Sort: 230},
+		{Key: "page.tiket-proses", Label: "WO Proses", Group: "Menu Layanan Tiket", AllowedRoles: allInternal, Sort: 240},
+		{Key: "page.tiket-selesai", Label: "WO Selesai", Group: "Menu Layanan Tiket", AllowedRoles: allInternal, Sort: 250},
+		{Key: "page.pelanggan-aktif", Label: "Pelanggan Aktif", Group: "Menu Pelanggan", AllowedRoles: allInternal, Sort: 300},
+		{Key: "page.pelanggan-corporate", Label: "Pelanggan Dedicated/SOHO", Group: "Menu Pelanggan", AllowedRoles: allInternal, Sort: 310},
+		{Key: "page.retail", Label: "Tagihan Pel. Retail", Group: "Menu Finance", AllowedRoles: manageFinance, Sort: 320},
+		{Key: "page.corporate", Label: "Tagihan Pel. Corporate", Group: "Menu Finance", AllowedRoles: manageFinance, Sort: 330},
+		{Key: "page.potensi-dismantle", Label: "Potensi Dismantle", Group: "Menu Pelanggan", AllowedRoles: manageSalesOps, Sort: 340},
+		{Key: "page.sales-order", Label: "Sales Order", Group: "Menu Sales / PSB", AllowedRoles: allInternal, Sort: 350},
+		{Key: "page.sales-order-reject", Label: "Sales Order Reject", Group: "Menu Sales / PSB", AllowedRoles: allInternal, Sort: 355},
+		{Key: "page.work-order", Label: "Work Order", Group: "Menu Sales / PSB", AllowedRoles: allInternal, Sort: 360},
+		{Key: "page.status-pelanggan", Label: "Status Koneksi Pelanggan", Group: "Menu Network", AllowedRoles: manageNetwork, Sort: 400},
+		{Key: "page.pppoe-aktif", Label: "PPPoE Aktif", Group: "Menu Network", AllowedRoles: manageNetwork, Sort: 410},
+		{Key: "page.status-ont", Label: "Status ONT", Group: "Menu Network", AllowedRoles: manageNetwork, Sort: 420},
+		{Key: "page.profil-mikrotik", Label: "Profil Mikrotik", Group: "Menu Network", AllowedRoles: manageNetwork, Sort: 430},
+		{Key: "page.mikrotik", Label: "Mikrotik", Group: "Menu Network", AllowedRoles: manageNetwork, Sort: 440},
+		{Key: "page.olt", Label: "OLT", Group: "Menu Network", AllowedRoles: manageNetwork, Sort: 450},
+		{Key: "page.odc", Label: "ODC", Group: "Menu Network", AllowedRoles: manageNetwork, Sort: 460},
+		{Key: "page.splitterodc", Label: "Splitter ODC", Group: "Menu Network", AllowedRoles: manageNetwork, Sort: 470},
+		{Key: "page.odp", Label: "ODP", Group: "Menu Network", AllowedRoles: manageNetwork, Sort: 480},
+		{Key: "page.laporan-keuangan", Label: "Laporan Keuangan", Group: "Menu Finance", AllowedRoles: manageFinance, Sort: 500},
+		{Key: "page.marketing-group-performance", Label: "Performa Group Marketing", Group: "Menu Laporan", AllowedRoles: manageSalesOps, Sort: 505},
+		{Key: "page.marketing-performance", Label: "Performa Marketing Individu", Group: "Menu Laporan", AllowedRoles: manageSalesOps, Sort: 506},
+		{Key: "page.sales-funnel", Label: "Funnel Sales", Group: "Menu Laporan", AllowedRoles: manageSalesOps, Sort: 507},
+		{Key: "page.piutang-pelanggan", Label: "Piutang Pelanggan", Group: "Menu Laporan", AllowedRoles: manageFinance, Sort: 508},
+		{Key: "page.teknisi-productivity", Label: "Produktivitas Teknisi", Group: "Menu Laporan", AllowedRoles: manageSalesOps, Sort: 509},
+		{Key: "page.odp-occupancy", Label: "ODP Occupancy", Group: "Menu Laporan", AllowedRoles: manageNetwork, Sort: 510},
+		{Key: "page.churn-dismantle", Label: "Churn / Dismantle", Group: "Menu Laporan", AllowedRoles: manageSalesOps, Sort: 511},
+		{Key: "page.customer-growth", Label: "Pertumbuhan Pelanggan", Group: "Menu Laporan", AllowedRoles: manageSalesOps, Sort: 512},
+		{Key: "page.package-composition", Label: "Komposisi Paket", Group: "Menu Laporan", AllowedRoles: manageSalesOps, Sort: 513},
+		{Key: "page.transaksi-keuangan", Label: "Transaksi Keuangan", Group: "Menu Finance", AllowedRoles: manageFinance, Sort: 514},
+		{Key: "page.daftar-akun", Label: "Daftar Akun", Group: "Menu Finance", AllowedRoles: manageFinance, Sort: 520},
+		{Key: "page.laporan-laba-rugi", Label: "Laporan Laba Rugi", Group: "Menu Finance", AllowedRoles: manageFinance, Sort: 540},
+		{Key: "page.laporan-perubahan-ekuitas", Label: "Laporan Perubahan Ekuitas", Group: "Menu Finance", AllowedRoles: manageFinance, Sort: 550},
+		{Key: "page.laporan-arus-kas", Label: "Laporan Arus Kas", Group: "Menu Finance", AllowedRoles: manageFinance, Sort: 560},
+		{Key: "action.users.add", Label: "Tombol Tambah Pengguna", Group: "Tombol Aksi", AllowedRoles: manageUsers, Sort: 700},
+		{Key: "action.users.edit", Label: "Aksi Edit Pengguna", Group: "Tombol Aksi", AllowedRoles: manageUsers, Sort: 701},
+		{Key: "action.users.delete", Label: "Aksi Hapus Pengguna", Group: "Tombol Aksi", AllowedRoles: manageUsers, Sort: 702},
+		{Key: "action.user-level.add", Label: "Tombol Tambah Level User", Group: "Tombol Aksi", AllowedRoles: manageUsers, Sort: 705},
+		{Key: "action.user-level.edit", Label: "Aksi Edit Level User", Group: "Tombol Aksi", AllowedRoles: manageUsers, Sort: 706},
+		{Key: "action.user-level.delete", Label: "Aksi Hapus Level User", Group: "Tombol Aksi", AllowedRoles: manageUsers, Sort: 707},
+		{Key: "action.marketing-group.add", Label: "Tombol Tambah Group Marketing", Group: "Tombol Aksi", AllowedRoles: manageUsers, Sort: 710},
+		{Key: "action.marketing-group.edit", Label: "Aksi Edit Group Marketing", Group: "Tombol Aksi", AllowedRoles: manageUsers, Sort: 711},
+		{Key: "action.marketing-group.delete", Label: "Aksi Hapus Group Marketing", Group: "Tombol Aksi", AllowedRoles: manageUsers, Sort: 712},
+		{Key: "action.daftar-akun.add", Label: "Tombol Tambah Daftar Akun", Group: "Tombol Aksi", AllowedRoles: manageFinance, Sort: 714},
+		{Key: "action.daftar-akun.detail", Label: "Aksi Detail Daftar Akun", Group: "Tombol Aksi", AllowedRoles: manageFinance, Sort: 715},
+		{Key: "action.daftar-akun.edit", Label: "Aksi Edit Daftar Akun", Group: "Tombol Aksi", AllowedRoles: manageFinance, Sort: 716},
+		{Key: "action.daftar-akun.delete", Label: "Aksi Hapus Daftar Akun", Group: "Tombol Aksi", AllowedRoles: manageFinance, Sort: 717},
+		{Key: "action.finance-transaksi.add", Label: "Tombol Tambah Transaksi Keuangan", Group: "Tombol Aksi", AllowedRoles: manageFinance, Sort: 718},
+		{Key: "action.finance-transaksi.detail", Label: "Aksi Detail Transaksi Keuangan", Group: "Tombol Aksi", AllowedRoles: manageFinance, Sort: 719},
+		{Key: "action.finance-transaksi.edit", Label: "Aksi Edit Transaksi Keuangan", Group: "Tombol Aksi", AllowedRoles: manageFinance, Sort: 720},
+		{Key: "action.finance-transaksi.delete", Label: "Aksi Hapus Transaksi Keuangan", Group: "Tombol Aksi", AllowedRoles: manageFinance, Sort: 721},
+		{Key: "action.retail.export-pdf", Label: "Aksi Export PDF Tagihan Retail", Group: "Tombol Aksi", AllowedRoles: manageFinance, Sort: 722},
+		{Key: "action.retail.export-excel", Label: "Aksi Export Excel Tagihan Retail", Group: "Tombol Aksi", AllowedRoles: manageFinance, Sort: 723},
+		{Key: "action.paket.add", Label: "Tombol Tambah Paket Internet", Group: "Tombol Aksi", AllowedRoles: managePackages, Sort: 724},
+		{Key: "action.paket.detail", Label: "Aksi Detail Paket Internet", Group: "Tombol Aksi", AllowedRoles: managePackages, Sort: 725},
+		{Key: "action.paket.edit", Label: "Aksi Edit Paket Internet", Group: "Tombol Aksi", AllowedRoles: managePackages, Sort: 726},
+		{Key: "action.paket.delete", Label: "Aksi Hapus Paket Internet", Group: "Tombol Aksi", AllowedRoles: managePackages, Sort: 727},
+		{Key: "action.add-on.add", Label: "Tombol Tambah Add On", Group: "Tombol Aksi", AllowedRoles: manageAddons, Sort: 728},
+		{Key: "action.add-on.detail", Label: "Aksi Detail Add On", Group: "Tombol Aksi", AllowedRoles: manageAddons, Sort: 729},
+		{Key: "action.add-on.edit", Label: "Aksi Edit Add On", Group: "Tombol Aksi", AllowedRoles: manageAddons, Sort: 730},
+		{Key: "action.add-on.delete", Label: "Aksi Hapus Add On", Group: "Tombol Aksi", AllowedRoles: manageAddons, Sort: 731},
+		{Key: "action.custom-pesan.add", Label: "Tombol Kirim Custom Pesan", Group: "Tombol Aksi", AllowedRoles: manageMessaging, Sort: 732},
+		{Key: "action.custom-pesan.detail", Label: "Aksi Detail Custom Pesan", Group: "Tombol Aksi", AllowedRoles: manageMessaging, Sort: 733},
+		{Key: "action.custom-pesan.delete", Label: "Aksi Hapus Custom Pesan", Group: "Tombol Aksi", AllowedRoles: manageMessaging, Sort: 734},
+		{Key: "action.tiket-baru.add", Label: "Tombol Tambah Tiket Baru", Group: "Tombol Aksi", AllowedRoles: ticketAddRoles, Sort: 740},
+		{Key: "action.tiket-baru.detail", Label: "Aksi Detail Tiket Baru", Group: "Tombol Aksi", AllowedRoles: allInternal, Sort: 742},
+		{Key: "action.tiket-baru.process", Label: "Aksi Proses Tiket", Group: "Tombol Aksi", AllowedRoles: ticketProcessRoles, Sort: 745},
+		{Key: "action.tiket.detail-ikr-technical", Label: "Aksi Detail Teknis IKR", Group: "Tombol Aksi", AllowedRoles: workOrderPushOltRoles, Sort: 745},
+		{Key: "action.tiket-proses.detail", Label: "Aksi Detail Tiket Proses", Group: "Tombol Aksi", AllowedRoles: allInternal, Sort: 746},
+		{Key: "action.tiket-proses.close", Label: "Aksi Close Tiket", Group: "Tombol Aksi", AllowedRoles: ticketCloseRoles, Sort: 747},
+		{Key: "action.tiket-proses.approve", Label: "Aksi Approve WO", Group: "Tombol Aksi", AllowedRoles: ticketApproveRoles, Sort: 748},
+		{Key: "action.tiket-selesai.detail", Label: "Aksi Detail Tiket Selesai", Group: "Tombol Aksi", AllowedRoles: allInternal, Sort: 749},
+		{Key: "action.sales-order.input-so", Label: "Tombol Input SO", Group: "Tombol Aksi", AllowedRoles: inputSoRoles, Sort: 750},
+		{Key: "action.sales-order.detail", Label: "Aksi Detail Sales Order", Group: "Tombol Aksi", AllowedRoles: allInternal, Sort: 750},
+		{Key: "action.sales-order-reject.detail", Label: "Aksi Detail Sales Order Reject", Group: "Tombol Aksi", AllowedRoles: allInternal, Sort: 750},
+		{Key: "action.sales-order.input-so.ikr-tab", Label: "Tab IKR pada Input SO", Group: "Tombol Aksi", AllowedRoles: inputSoRoles, Sort: 751},
+		{Key: "action.sales-order.input-so.corporate-tab", Label: "Tab Pelanggan Corporate pada Input SO", Group: "Tombol Aksi", AllowedRoles: inputSoRoles, Sort: 752},
+		{Key: "action.sales-order.validate", Label: "Aksi Validasi Sales Order", Group: "Tombol Aksi", AllowedRoles: manageSalesOps, Sort: 753},
+		{Key: "action.sales-order.process", Label: "Aksi Proses Sales Order", Group: "Tombol Aksi", AllowedRoles: workOrderProcessRoles, Sort: 754},
+		{Key: "action.sales-order.reject", Label: "Aksi Reject Sales Order", Group: "Tombol Aksi", AllowedRoles: manageSalesOps, Sort: 755},
+		{Key: "action.work-order.activate", Label: "Aksi Aktivasi Work Order", Group: "Tombol Aksi", AllowedRoles: workOrderActivateRoles, Sort: 756},
+		{Key: "action.work-order.push-olt", Label: "Aksi Push OLT Work Order", Group: "Tombol Aksi", AllowedRoles: workOrderPushOltRoles, Sort: 757},
+		{Key: "action.work-order.submit-eviden", Label: "Aksi Submit Eviden", Group: "Tombol Aksi", AllowedRoles: workOrderSubmitEvidenRoles, Sort: 758},
+		{Key: "action.work-order.approve-eviden", Label: "Aksi Approve Eviden", Group: "Tombol Aksi", AllowedRoles: workOrderApproveRoles, Sort: 759},
+		{Key: "action.work-order.review-eviden", Label: "Aksi Review Eviden", Group: "Tombol Aksi", AllowedRoles: workOrderApproveRoles, Sort: 760},
+		{Key: "action.work-order.reject", Label: "Aksi Reject Work Order", Group: "Tombol Aksi", AllowedRoles: manageSalesOps, Sort: 760},
+		{Key: "action.pelanggan-aktif.detail", Label: "Aksi Detail Pelanggan Aktif", Group: "Tombol Aksi", AllowedRoles: allInternal, Sort: 761},
+		{Key: "action.potensi-dismantle.process", Label: "Aksi Proses Pelanggan Dismantle", Group: "Tombol Aksi", AllowedRoles: manageSalesOps, Sort: 763},
+		{Key: "action.pelanggan-corporate.add", Label: "Tombol Tambah Corporate", Group: "Tombol Aksi", AllowedRoles: manageSalesOps, Sort: 764},
+		{Key: "action.pelanggan-corporate.detail", Label: "Aksi Detail Pelanggan Corporate", Group: "Tombol Aksi", AllowedRoles: allInternal, Sort: 765},
+		{Key: "action.pelanggan-corporate.edit", Label: "Aksi Edit Pelanggan Corporate", Group: "Tombol Aksi", AllowedRoles: manageSalesOps, Sort: 766},
+		{Key: "action.pelanggan-corporate.upgrade", Label: "Aksi Upgrade Pelanggan Corporate", Group: "Tombol Aksi", AllowedRoles: manageSalesOps, Sort: 767},
+		{Key: "action.pelanggan-corporate.generate-invoice", Label: "Aksi Generate Invoice Corporate", Group: "Tombol Aksi", AllowedRoles: manageSalesOps, Sort: 768},
+		{Key: "action.pelanggan-corporate.print-invoice", Label: "Aksi Print Invoice Corporate", Group: "Tombol Aksi", AllowedRoles: allInternal, Sort: 769},
+		{Key: "action.pelanggan-corporate.delete", Label: "Aksi Hapus Pelanggan Corporate", Group: "Tombol Aksi", AllowedRoles: manageSalesOps, Sort: 770},
+		{Key: "action.status-ont.detail", Label: "Aksi Detail Status ONT", Group: "Tombol Aksi", AllowedRoles: manageNetwork, Sort: 771},
+		{Key: "action.status-ont.restart", Label: "Aksi Restart ONT", Group: "Tombol Aksi", AllowedRoles: manageNetwork, Sort: 772},
+		{Key: "action.status-ont.change-ont", Label: "Aksi Ganti ONT", Group: "Tombol Aksi", AllowedRoles: manageNetwork, Sort: 773},
+		{Key: "action.status-ont.reconfig", Label: "Aksi Reconfig ONU", Group: "Tombol Aksi", AllowedRoles: manageNetwork, Sort: 774},
+		{Key: "action.status-pelanggan.realtime", Label: "Aksi Realtime Status Koneksi Pelanggan", Group: "Tombol Aksi", AllowedRoles: manageNetwork, Sort: 775},
+		{Key: "action.retail.generate", Label: "Tombol Generate Tagihan Retail", Group: "Tombol Aksi", AllowedRoles: manageFinance, Sort: 776},
+		{Key: "action.retail.reminder", Label: "Aksi Kirim Reminder Retail", Group: "Tombol Aksi", AllowedRoles: manageFinance, Sort: 777},
+		{Key: "action.retail.pay", Label: "Aksi Bayar Tagihan Retail", Group: "Tombol Aksi", AllowedRoles: manageFinance, Sort: 778},
+		{Key: "action.retail.isolir", Label: "Aksi Isolir Pelanggan Retail", Group: "Tombol Aksi", AllowedRoles: manageFinance, Sort: 779},
+		{Key: "action.retail.unisolir", Label: "Aksi Unisolir Pelanggan Retail", Group: "Tombol Aksi", AllowedRoles: manageFinance, Sort: 780},
+		{Key: "action.corporate.pay", Label: "Aksi Bayar Tagihan Corporate", Group: "Tombol Aksi", AllowedRoles: manageFinance, Sort: 781},
+		{Key: "action.profil-mikrotik.add", Label: "Tombol Tambah Profil Mikrotik", Group: "Tombol Aksi", AllowedRoles: manageNetwork, Sort: 782},
+		{Key: "action.profil-mikrotik.detail", Label: "Aksi Detail Profil Mikrotik", Group: "Tombol Aksi", AllowedRoles: manageNetwork, Sort: 783},
+		{Key: "action.profil-mikrotik.edit", Label: "Aksi Edit Profil Mikrotik", Group: "Tombol Aksi", AllowedRoles: manageNetwork, Sort: 784},
+		{Key: "action.profil-mikrotik.delete", Label: "Aksi Hapus Profil Mikrotik", Group: "Tombol Aksi", AllowedRoles: manageNetwork, Sort: 785},
+		{Key: "action.mikrotik.add", Label: "Tombol Tambah Mikrotik", Group: "Tombol Aksi", AllowedRoles: manageNetwork, Sort: 786},
+		{Key: "action.mikrotik.edit", Label: "Aksi Edit Mikrotik", Group: "Tombol Aksi", AllowedRoles: manageNetwork, Sort: 787},
+		{Key: "action.mikrotik.delete", Label: "Aksi Hapus Mikrotik", Group: "Tombol Aksi", AllowedRoles: manageNetwork, Sort: 788},
+		{Key: "action.olt.add", Label: "Tombol Tambah OLT", Group: "Tombol Aksi", AllowedRoles: manageNetwork, Sort: 789},
+		{Key: "action.olt.edit", Label: "Aksi Edit OLT", Group: "Tombol Aksi", AllowedRoles: manageNetwork, Sort: 790},
+		{Key: "action.olt.delete", Label: "Aksi Hapus OLT", Group: "Tombol Aksi", AllowedRoles: manageNetwork, Sort: 791},
+		{Key: "action.odc.add", Label: "Tombol Tambah ODC", Group: "Tombol Aksi", AllowedRoles: manageNetwork, Sort: 792},
+		{Key: "action.odc.edit", Label: "Aksi Edit ODC", Group: "Tombol Aksi", AllowedRoles: manageNetwork, Sort: 793},
+		{Key: "action.odc.delete", Label: "Aksi Hapus ODC", Group: "Tombol Aksi", AllowedRoles: manageNetwork, Sort: 794},
+		{Key: "action.splitter.add", Label: "Tombol Tambah Splitter ODC", Group: "Tombol Aksi", AllowedRoles: manageNetwork, Sort: 795},
+		{Key: "action.splitter.detail", Label: "Aksi Detail Splitter ODC", Group: "Tombol Aksi", AllowedRoles: manageNetwork, Sort: 796},
+		{Key: "action.splitter.edit", Label: "Aksi Edit Splitter ODC", Group: "Tombol Aksi", AllowedRoles: manageNetwork, Sort: 797},
+		{Key: "action.splitter.delete", Label: "Aksi Hapus Splitter ODC", Group: "Tombol Aksi", AllowedRoles: manageNetwork, Sort: 798},
+		{Key: "action.odp.add", Label: "Tombol Tambah ODP", Group: "Tombol Aksi", AllowedRoles: manageNetwork, Sort: 799},
+		{Key: "action.odp.detail", Label: "Aksi Detail ODP", Group: "Tombol Aksi", AllowedRoles: manageNetwork, Sort: 800},
+		{Key: "action.odp.edit", Label: "Aksi Edit ODP", Group: "Tombol Aksi", AllowedRoles: manageNetwork, Sort: 801},
+		{Key: "action.odp.delete", Label: "Aksi Hapus ODP", Group: "Tombol Aksi", AllowedRoles: manageNetwork, Sort: 802},
+	}
+}
+
+func aksesMenuSeedDefaults(ctx context.Context, db *sql.DB, perusahaan string) {
+	aksesMenuEnsureSchema(ctx, db, perusahaan)
+	if strings.TrimSpace(perusahaan) == "" {
+		return
+	}
+	defs := aksesMenuDefinitions()
+	roles := aksesMenuKnownRoles(ctx, db, perusahaan)
+	if len(defs) == 0 || len(roles) == 0 {
+		return
+	}
+	stmt, err := db.PrepareContext(ctx, `
+		INSERT INTO tb_akses_menu (perusahaan, level, access_key, is_allowed, na)
+		VALUES (?, ?, ?, ?, '0')
+		ON DUPLICATE KEY UPDATE updated_at = updated_at
+	`)
+	if err != nil {
+		return
+	}
+	defer stmt.Close()
+	for _, def := range defs {
+		allowedSet := rolesSet(def.AllowedRoles)
+		for _, role := range roles {
+			allowed := 0
+			if allowedSet[utils.NormalizeRole(role)] {
+				allowed = 1
+			}
+			_, _ = stmt.ExecContext(ctx, strings.TrimSpace(perusahaan), utils.NormalizeRole(role), def.Key, allowed)
+		}
+	}
+}
+
+func aksesMenuGroupedDefinitions() map[string][]map[string]interface{} {
+	grouped := map[string][]map[string]interface{}{}
+	for _, def := range aksesMenuDefinitions() {
+		group := strings.TrimSpace(def.Group)
+		if group == "" {
+			group = "Lainnya"
+		}
+		grouped[group] = append(grouped[group], map[string]interface{}{
+			"key":   def.Key,
+			"label": def.Label,
+			"sort":  def.Sort,
+		})
+	}
+	for groupName, items := range grouped {
+		sort.SliceStable(items, func(i, j int) bool {
+			iSort, _ := items[i]["sort"].(int)
+			jSort, _ := items[j]["sort"].(int)
+			if iSort != jSort {
+				return iSort < jSort
+			}
+			iLabel := strings.TrimSpace(fmt.Sprintf("%v", items[i]["label"]))
+			jLabel := strings.TrimSpace(fmt.Sprintf("%v", items[j]["label"]))
+			return iLabel < jLabel
+		})
+		grouped[groupName] = items
+	}
+	return grouped
+}
+
+func aksesMenuParsePayload(r *http.Request) (map[string]string, []string, error) {
+	contentType := strings.ToLower(strings.TrimSpace(strings.Split(r.Header.Get("Content-Type"), ";")[0]))
+	payload := map[string]string{}
+	selected := make([]string, 0)
+	appendKey := func(raw string) {
+		key := strings.TrimSpace(raw)
+		if key == "" {
+			return
+		}
+		selected = append(selected, key)
+	}
+
+	if strings.Contains(contentType, "application/json") || contentType == "" {
+		var body map[string]interface{}
+		if err := utils.DecodeJSON(r, &body); err != nil {
+			return nil, nil, fmt.Errorf("Body JSON tidak valid")
+		}
+		for key, value := range body {
+			if key == "access_keys" || key == "access_keys[]" {
+				switch casted := value.(type) {
+				case []interface{}:
+					for _, item := range casted {
+						appendKey(fmt.Sprintf("%v", item))
+					}
+				default:
+					appendKey(fmt.Sprintf("%v", casted))
+				}
+				continue
+			}
+			payload[key] = strings.TrimSpace(fmt.Sprintf("%v", value))
+		}
+		return payload, selected, nil
+	}
+
+	if err := r.ParseMultipartForm(32 << 20); err != nil && err != http.ErrNotMultipart {
+		if err := r.ParseForm(); err != nil {
+			return nil, nil, fmt.Errorf("Form request tidak valid")
+		}
+	}
+	for key, values := range r.Form {
+		if key == "access_keys[]" || key == "access_keys" {
+			for _, item := range values {
+				appendKey(item)
+			}
+			continue
+		}
+		if len(values) > 0 {
+			payload[key] = strings.TrimSpace(values[0])
+		}
+	}
+	return payload, selected, nil
+}
+
+func (c *AksesMenuController) Get(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		utils.Error(w, http.StatusMethodNotAllowed, "Method tidak diizinkan", nil)
+		return
+	}
+	user, ok := userLevelRequireUser(w, r)
+	if !ok {
+		return
+	}
+	if err := utils.RequireAccessKey(r.Context(), c.App.DB, user, "capability.manage_users"); err != nil {
+		utils.Error(w, http.StatusForbidden, "Anda tidak memiliki akses kelola pengguna", nil)
+		return
+	}
+	if err := utils.RequireAccessKey(r.Context(), c.App.DB, user, "page.akses-menu"); err != nil {
+		utils.Error(w, http.StatusForbidden, "Anda tidak memiliki akses petakan hak akses", nil)
+		return
+	}
+
+	perusahaan := strings.TrimSpace(user.Perusahaan)
+	aksesMenuSeedDefaults(r.Context(), c.App.DB, perusahaan)
+	roles := aksesMenuKnownRoles(r.Context(), c.App.DB, perusahaan)
+	role := utils.NormalizeRole(strings.TrimSpace(r.URL.Query().Get("role")))
+	if len(roles) == 0 {
+		utils.Success(w, "Hak akses berhasil dimuat", map[string]interface{}{
+			"role":        "",
+			"roles":       []map[string]interface{}{},
+			"groups":      map[string][]map[string]interface{}{},
+			"permissions": map[string]bool{},
+		})
+		return
+	}
+	validRole := false
+	for _, item := range roles {
+		if item == role {
+			validRole = true
+			break
+		}
+	}
+	if !validRole {
+		role = roles[0]
+	}
+
+	roleRows := make([]map[string]interface{}, 0, len(roles))
+	for _, code := range roles {
+		label := strings.ReplaceAll(code, "_", " ")
+		roleRows = append(roleRows, map[string]interface{}{
+			"code":  code,
+			"label": strings.Title(label),
+		})
+	}
+
+	rows, err := c.App.DB.QueryContext(r.Context(), `
+		SELECT access_key, is_allowed
+		FROM tb_akses_menu
+		WHERE perusahaan = ? AND level = ? AND na = '0'
+	`, perusahaan, role)
+	permissions := map[string]bool{}
+	if err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var key string
+			var allowed int
+			if scanErr := rows.Scan(&key, &allowed); scanErr != nil {
+				continue
+			}
+			permissions[strings.TrimSpace(key)] = allowed == 1
+		}
+	}
+	for _, def := range aksesMenuDefinitions() {
+		if _, ok := permissions[def.Key]; !ok {
+			permissions[def.Key] = false
+		}
+	}
+
+	utils.Success(w, "Hak akses berhasil dimuat", map[string]interface{}{
+		"role":        role,
+		"roles":       roleRows,
+		"groups":      aksesMenuGroupedDefinitions(),
+		"permissions": permissions,
+	})
+}
+
+func (c *AksesMenuController) Save(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		utils.Error(w, http.StatusMethodNotAllowed, "Method tidak diizinkan", nil)
+		return
+	}
+	user, ok := userLevelRequireUser(w, r)
+	if !ok {
+		return
+	}
+	if err := utils.RequireAccessKey(r.Context(), c.App.DB, user, "capability.manage_users"); err != nil {
+		utils.Error(w, http.StatusForbidden, "Anda tidak memiliki akses kelola pengguna", nil)
+		return
+	}
+	if err := utils.RequireAccessKey(r.Context(), c.App.DB, user, "page.akses-menu"); err != nil {
+		utils.Error(w, http.StatusForbidden, "Anda tidak memiliki akses petakan hak akses", nil)
+		return
+	}
+
+	payload, selectedKeys, err := aksesMenuParsePayload(r)
+	if err != nil {
+		utils.Error(w, http.StatusBadRequest, err.Error(), nil)
+		return
+	}
+
+	perusahaan := strings.TrimSpace(user.Perusahaan)
+	aksesMenuSeedDefaults(r.Context(), c.App.DB, perusahaan)
+	role := utils.NormalizeRole(strings.TrimSpace(payload["role"]))
+	roles := aksesMenuKnownRoles(r.Context(), c.App.DB, perusahaan)
+	roleValid := false
+	for _, item := range roles {
+		if item == role {
+			roleValid = true
+			break
+		}
+	}
+	if !roleValid {
+		utils.Error(w, http.StatusBadRequest, "Level user tidak valid", nil)
+		return
+	}
+
+	selectedSet := map[string]bool{}
+	for _, key := range selectedKeys {
+		selectedSet[strings.TrimSpace(key)] = true
+	}
+	defs := aksesMenuDefinitions()
+	stmt, prepErr := c.App.DB.PrepareContext(r.Context(), `
+		INSERT INTO tb_akses_menu (perusahaan, level, access_key, is_allowed, na)
+		VALUES (?, ?, ?, ?, '0')
+		ON DUPLICATE KEY UPDATE is_allowed = VALUES(is_allowed), na = '0'
+	`)
+	if prepErr != nil {
+		utils.Error(w, http.StatusInternalServerError, "Prepare simpan hak akses gagal", nil)
+		return
+	}
+	defer stmt.Close()
+
+	for _, def := range defs {
+		allowed := 0
+		if selectedSet[def.Key] {
+			allowed = 1
+		}
+		if _, execErr := stmt.ExecContext(r.Context(), perusahaan, role, def.Key, allowed); execErr != nil {
+			utils.Error(w, http.StatusInternalServerError, "Gagal menyimpan hak akses", nil)
+			return
+		}
+	}
+
+	utils.Success(w, "Hak akses berhasil disimpan", map[string]interface{}{
+		"updated": len(defs),
+	})
+}
