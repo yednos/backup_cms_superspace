@@ -1,0 +1,459 @@
+import { getConfiguredApiBase } from './config.js?v=20260420-0940';
+
+function toAbsoluteApiBase() {
+  return getConfiguredApiBase();
+}
+
+function isPlainObject(value) {
+  return value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function buildJsonResponse(payload, status = 200) {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: { 'Content-Type': 'application/json' }
+  });
+}
+
+function normalizeErrorPayload(json, fallbackMessage) {
+  return {
+    success: false,
+    message: String(json?.message || fallbackMessage || 'Request gagal')
+  };
+}
+
+function normalizeFlattenPayload(json, fallbackMessage) {
+  const data = json?.data;
+  if (isPlainObject(data)) {
+    return {
+      success: true,
+      message: String(json?.message || fallbackMessage || 'OK'),
+      ...data
+    };
+  }
+  if (Array.isArray(data)) {
+    const passthroughMeta = isPlainObject(json)
+      ? Object.fromEntries(
+          Object.entries(json).filter(([key]) => !['success', 'message', 'data'].includes(String(key)))
+        )
+      : {};
+    return {
+      success: true,
+      message: String(json?.message || fallbackMessage || 'OK'),
+      ...passthroughMeta,
+      data
+    };
+  }
+  return {
+    success: true,
+    message: String(json?.message || fallbackMessage || 'OK')
+  };
+}
+
+function normalizeDataPayload(json, fallbackMessage) {
+  return {
+    success: true,
+    message: String(json?.message || fallbackMessage || 'OK'),
+    data: json?.data ?? {}
+  };
+}
+
+function setAppSessionFromUser(user) {
+  const payload = isPlainObject(user) ? user : {};
+  const role = String(payload.level || '').toLowerCase().replace(/\s+/g, '_').replace(/-/g, '_');
+  window.APP_SESSION = {
+    user: payload,
+    userId: Number(payload.id_user || 0),
+    roleNormalized: role,
+    capabilities: Array.isArray(payload.capabilities) ? payload.capabilities : []
+  };
+  return window.APP_SESSION;
+}
+
+function clearAppSession() {
+  window.APP_SESSION = {
+    user: {},
+    userId: 0,
+    roleNormalized: '',
+    capabilities: []
+  };
+}
+
+function mapLegacyApiRequest(url) {
+  const pathname = url.pathname;
+  const marker = '/api/';
+  const apiIndex = pathname.indexOf(marker);
+  if (apiIndex < 0) return null;
+  const relativePath = pathname.slice(apiIndex + marker.length);
+  const legacyKey = relativePath.replace(/\.php$/, '');
+  const search = url.search || '';
+
+  const detailId = () => {
+    const raw = String(url.searchParams.get('id') || '').trim();
+    return raw !== '' ? encodeURIComponent(raw) : '';
+  };
+  const detailKindQuery = () => {
+    const raw = String(url.searchParams.get('jenis_pelanggan') || '').trim();
+    return raw !== '' ? `?jenis_pelanggan=${encodeURIComponent(raw)}` : '';
+  };
+
+  const mappings = {
+    'dashboard': { endpoint: `dashboard${search}`, mode: 'flatten', fallbackMessage: 'Ringkasan dashboard' },
+    'dashboard-monitoring': { endpoint: `dashboard/monitoring${search}`, mode: 'flatten', fallbackMessage: 'Ringkasan dashboard monitoring' },
+    'login': { endpoint: 'auth/login', mode: 'login', fallbackMessage: 'Login berhasil' },
+    'logout': { endpoint: 'auth/logout', mode: 'logout', fallbackMessage: 'Logout berhasil' },
+    'session': { endpoint: 'auth/me', mode: 'session', fallbackMessage: 'Status sesi' },
+
+    'corporate-tagihan/list': { endpoint: `corporate-tagihan${search}`, mode: 'flatten', fallbackMessage: 'Daftar tagihan corporate' },
+    'corporate-tagihan/payment-options': { endpoint: 'corporate-tagihan/payment-options', mode: 'flatten', fallbackMessage: 'Opsi pembayaran corporate' },
+    'corporate-tagihan/pay': { endpoint: 'corporate-tagihan/pay', mode: 'data', fallbackMessage: 'Pembayaran corporate berhasil disimpan' },
+
+    'finance-report/laba-rugi': { endpoint: `finance-report/laba-rugi${search}`, mode: 'flatten', fallbackMessage: 'Laporan laba rugi' },
+    'finance-report/arus-kas': { endpoint: `finance-report/arus-kas${search}`, mode: 'flatten', fallbackMessage: 'Laporan arus kas' },
+    'finance-report/neraca': { endpoint: `finance-report/neraca${search}`, mode: 'flatten', fallbackMessage: 'Laporan neraca' },
+    'finance-report/perubahan-ekuitas': { endpoint: `finance-report/perubahan-ekuitas${search}`, mode: 'flatten', fallbackMessage: 'Laporan perubahan ekuitas' },
+    'finance-report/marketing-performance': { endpoint: `finance-report/marketing-performance${search}`, mode: 'flatten', fallbackMessage: 'Laporan performa marketing' },
+    'finance-report/marketing-group-performance': { endpoint: `finance-report/marketing-group-performance${search}`, mode: 'flatten', fallbackMessage: 'Laporan performa group marketing' },
+    'finance-report/teknisi-productivity': { endpoint: `finance-report/teknisi-productivity${search}`, mode: 'flatten', fallbackMessage: 'Laporan produktivitas teknisi' },
+    'finance-report/sales-funnel': { endpoint: `finance-report/sales-funnel${search}`, mode: 'flatten', fallbackMessage: 'Laporan funnel sales' },
+    'finance-report/churn-dismantle': { endpoint: `finance-report/churn-dismantle${search}`, mode: 'flatten', fallbackMessage: 'Laporan churn / dismantle' },
+    'finance-report/customer-growth': { endpoint: `finance-report/customer-growth${search}`, mode: 'flatten', fallbackMessage: 'Laporan pertumbuhan pelanggan' },
+    'finance-report/package-composition': { endpoint: `finance-report/package-composition${search}`, mode: 'flatten', fallbackMessage: 'Laporan komposisi paket' },
+    'finance-report/odp-occupancy': { endpoint: `finance-report/odp-occupancy${search}`, mode: 'flatten', fallbackMessage: 'Laporan occupancy ODP' },
+    'finance-report/piutang-pelanggan': { endpoint: `finance-report/piutang-pelanggan${search}`, mode: 'flatten', fallbackMessage: 'Laporan piutang pelanggan' },
+    'daftar-akun/list': { endpoint: `daftar-akun/list${search}`, mode: 'flatten', fallbackMessage: 'Daftar akun' },
+    'daftar-akun/detail': { endpoint: `daftar-akun/detail${search}`, mode: 'data', fallbackMessage: 'Detail akun' },
+    'daftar-akun/add': { endpoint: 'daftar-akun/add', mode: 'data', fallbackMessage: 'Akun berhasil ditambahkan' },
+    'daftar-akun/update': { endpoint: 'daftar-akun/update', mode: 'data', fallbackMessage: 'Akun berhasil diperbarui' },
+    'daftar-akun/delete': { endpoint: 'daftar-akun/delete', mode: 'data', fallbackMessage: 'Akun berhasil dihapus' },
+    'users/list': { endpoint: `users${search}`, mode: 'flatten', fallbackMessage: 'Daftar pengguna' },
+    'users/detail': { endpoint: `users/detail${search}`, mode: 'data', fallbackMessage: 'Detail pengguna' },
+    'users/options': { endpoint: `users/options${search}`, mode: 'flatten', fallbackMessage: 'Opsi data pengguna' },
+    'users/add': { endpoint: 'users/add', mode: 'data', fallbackMessage: 'Pengguna baru berhasil ditambahkan' },
+    'users/update': { endpoint: 'users/update', mode: 'data', fallbackMessage: 'Data pengguna berhasil diperbarui' },
+    'users/delete': { endpoint: 'users/delete', mode: 'data', fallbackMessage: 'Pengguna berhasil dihapus' },
+    'users/check-username': { endpoint: `users/check-username${search}`, mode: 'flatten', fallbackMessage: 'Status username' },
+    'marketing-group/list': { endpoint: `marketing-group${search}`, mode: 'flatten', fallbackMessage: 'Daftar group marketing' },
+    'marketing-group/form-options': { endpoint: `marketing-group/form-options${search}`, mode: 'flatten', fallbackMessage: 'Opsi form group marketing' },
+    'marketing-group/detail': { endpoint: `marketing-group/detail${search}`, mode: 'data', fallbackMessage: 'Detail group marketing' },
+    'marketing-group/save': { endpoint: 'marketing-group/save', mode: 'data', fallbackMessage: 'Group marketing berhasil disimpan' },
+    'marketing-group/delete': { endpoint: 'marketing-group/delete', mode: 'data', fallbackMessage: 'Group marketing berhasil dihapus' },
+    'kpi-target/list': { endpoint: `kpi-target${search}`, mode: 'flatten', fallbackMessage: 'Daftar target KPI' },
+    'kpi-target/form-options': { endpoint: `kpi-target/form-options${search}`, mode: 'flatten', fallbackMessage: 'Opsi target KPI' },
+    'kpi-target/detail': { endpoint: `kpi-target/detail${search}`, mode: 'data', fallbackMessage: 'Detail target KPI' },
+    'kpi-target/save': { endpoint: 'kpi-target/save', mode: 'data', fallbackMessage: 'Target KPI berhasil disimpan' },
+    'kpi-target/delete': { endpoint: 'kpi-target/delete', mode: 'data', fallbackMessage: 'Scheme KPI berhasil dihapus' },
+    'user-level/list': { endpoint: `user-level/list${search}`, mode: 'flatten', fallbackMessage: 'Daftar level user' },
+    'user-level/detail': { endpoint: `user-level/detail${search}`, mode: 'data', fallbackMessage: 'Detail level user' },
+    'user-level/add': { endpoint: 'user-level/add', mode: 'data', fallbackMessage: 'Level user berhasil ditambahkan' },
+    'user-level/update': { endpoint: 'user-level/update', mode: 'data', fallbackMessage: 'Level user berhasil diperbarui' },
+    'user-level/delete': { endpoint: 'user-level/delete', mode: 'data', fallbackMessage: 'Level user berhasil dihapus' },
+    'akses-menu/get': { endpoint: `akses-menu/get${search}`, mode: 'flatten', fallbackMessage: 'Hak akses berhasil dimuat' },
+    'akses-menu/save': { endpoint: 'akses-menu/save', mode: 'data', fallbackMessage: 'Hak akses berhasil disimpan' },
+    'scope-map/get': { endpoint: `scope-map/get${search}`, mode: 'flatten', fallbackMessage: 'Scope data berhasil dimuat' },
+    'scope-map/save': { endpoint: 'scope-map/save', mode: 'data', fallbackMessage: 'Scope data berhasil disimpan' },
+    'payment-gate/get': { endpoint: `payment-gate/get${search}`, mode: 'flatten', fallbackMessage: 'Konfigurasi payment gateway' },
+    'payment-gate/update': { endpoint: 'payment-gate/update', mode: 'data', fallbackMessage: 'Konfigurasi berhasil disimpan' },
+
+    'finance-transaksi/list': { endpoint: `finance-transaksi${search}`, mode: 'flatten', fallbackMessage: 'Daftar transaksi keuangan' },
+    'finance-transaksi/options': { endpoint: 'finance-transaksi/options', mode: 'flatten', fallbackMessage: 'Opsi transaksi keuangan' },
+    'finance-transaksi/detail': { endpoint: `finance-transaksi/detail?id=${detailId()}`, mode: 'data', fallbackMessage: 'Detail transaksi keuangan' },
+    'finance-transaksi/add': { endpoint: 'finance-transaksi/add', mode: 'data', fallbackMessage: 'Transaksi keuangan berhasil disimpan' },
+    'finance-transaksi/close-book': { endpoint: 'finance-transaksi/close-book', mode: 'data', fallbackMessage: 'Tutup buku berhasil diproses' },
+    'finance-transaksi/update': { endpoint: 'finance-transaksi/update', mode: 'data', fallbackMessage: 'Transaksi keuangan berhasil diperbarui' },
+    'finance-transaksi/delete': { endpoint: 'finance-transaksi/delete', mode: 'data', fallbackMessage: 'Transaksi keuangan berhasil dihapus' },
+
+    'pppoe-aktif/list': { endpoint: `pppoe-aktif${search}`, mode: 'flatten', fallbackMessage: 'Daftar PPPoE aktif' },
+    'pelanggan-aktif/list': { endpoint: `pelanggan-aktif${search}`, mode: 'flatten', fallbackMessage: 'Daftar pelanggan aktif' },
+    'pelanggan-aktif/detail': { endpoint: `pelanggan-aktif/${detailId()}`, mode: 'data', fallbackMessage: 'Detail pelanggan aktif' },
+    'pelanggan-aktif/dismantle': { endpoint: 'pelanggan-aktif/dismantle', mode: 'data', fallbackMessage: 'Pelanggan berhasil didismantle' },
+    'pelanggan-corporate/list': { endpoint: `pelanggan-corporate${search}`, mode: 'flatten', fallbackMessage: 'Daftar pelanggan corporate' },
+    'pelanggan-corporate/detail': { endpoint: `pelanggan-corporate/detail${search}`, mode: 'flatten', fallbackMessage: 'Detail pelanggan corporate' },
+    'pelanggan-corporate/options': { endpoint: 'pelanggan-corporate/options', mode: 'flatten', fallbackMessage: 'Opsi pelanggan corporate' },
+    'pelanggan-corporate/add': { endpoint: 'pelanggan-corporate/add', mode: 'data', fallbackMessage: 'Pelanggan corporate berhasil ditambahkan' },
+    'pelanggan-corporate/update': { endpoint: 'pelanggan-corporate/update', mode: 'data', fallbackMessage: 'Pelanggan corporate berhasil diperbarui' },
+    'pelanggan-corporate/delete': { endpoint: 'pelanggan-corporate/delete', mode: 'data', fallbackMessage: 'Pelanggan corporate berhasil dihapus' },
+    'pelanggan-corporate/generate-invoice': { endpoint: 'pelanggan-corporate/generate-invoice', mode: 'data', fallbackMessage: 'Invoice corporate berhasil dibuat' },
+
+    'retail-tagihan/list': { endpoint: `retail-tagihan${search}`, mode: 'flatten', fallbackMessage: 'Daftar tagihan retail' },
+    'retail-tagihan/payment-options': { endpoint: 'retail-tagihan/payment-options', mode: 'flatten', fallbackMessage: 'Opsi pembayaran retail' },
+    'retail-tagihan/generate': { endpoint: 'retail-tagihan/generate', mode: 'flatten', fallbackMessage: 'Generate tagihan retail selesai' },
+    'retail-tagihan/manual-isolir': { endpoint: 'retail-tagihan/manual-isolir', mode: 'flatten', fallbackMessage: 'Proses isolir manual selesai' },
+    'retail-tagihan/pay': { endpoint: 'retail-tagihan/pay', mode: 'data', fallbackMessage: 'Pembayaran retail berhasil disimpan' },
+    'retail-tagihan/send-reminder': { endpoint: 'retail-tagihan/send-reminder', mode: 'data', fallbackMessage: 'Reminder retail berhasil dikirim' },
+    'retail-tagihan/toggle-isolir': { endpoint: 'retail-tagihan/toggle-isolir', mode: 'data', fallbackMessage: 'Aksi isolir retail berhasil diproses' },
+
+    'sales-order/list': { endpoint: `sales-order${search}`, mode: 'flatten', fallbackMessage: 'Daftar sales order' },
+    'sales-order/detail': { endpoint: `sales-order/${detailId()}${detailKindQuery()}`, mode: 'data', fallbackMessage: 'Detail sales order' },
+    'sales-order/validate': { endpoint: 'sales-order/validate', mode: 'data', fallbackMessage: 'Sales order berhasil divalidasi' },
+    'sales-order/reject': { endpoint: 'sales-order/reject', mode: 'data', fallbackMessage: 'Sales order berhasil direject' },
+    'sales-order/process': { endpoint: 'sales-order/process', mode: 'data', fallbackMessage: 'Sales order berhasil diproses' },
+    'sales-order/create': { endpoint: 'sales-order/create', mode: 'data', fallbackMessage: 'Gagal menyimpan data SO' },
+    'sales-order/form-options': { endpoint: `sales-order/form-options${search}`, mode: 'data', fallbackMessage: 'Opsi input sales order' },
+    'sales-order/marketing-options': { endpoint: `sales-order/marketing-options${search}`, mode: 'data', fallbackMessage: 'Opsi marketing' },
+    'sales-order/odp-nearest': { endpoint: `sales-order/odp-nearest${search}`, mode: 'data', fallbackMessage: 'Daftar ODP terdekat' },
+    'sales-order/corporate-options': { endpoint: `sales-order/corporate-options${search}`, mode: 'data', fallbackMessage: 'Opsi input corporate' },
+    'sales-order/corporate-marketing-options': { endpoint: `sales-order/corporate-marketing-options${search}`, mode: 'data', fallbackMessage: 'Opsi marketing corporate' },
+    'sales-order/corporate-create': { endpoint: 'sales-order/corporate-create', mode: 'data', fallbackMessage: 'Gagal menyimpan data SO corporate' },
+    'sales-order/soho-tif-options': { endpoint: `sales-order/soho-tif-options${search}`, mode: 'data', fallbackMessage: 'Opsi input Soho Bitstream' },
+    'sales-order/soho-tif-marketing-options': { endpoint: `sales-order/soho-tif-marketing-options${search}`, mode: 'data', fallbackMessage: 'Opsi marketing Soho Bitstream' },
+    'sales-order/soho-tif-create': { endpoint: 'sales-order/soho-tif-create', mode: 'data', fallbackMessage: 'Gagal menyimpan data SO Soho Bitstream' },
+    'sales-order/soho-tif-resend-fb-link': { endpoint: 'sales-order/soho-tif-resend-fb-link', mode: 'data', fallbackMessage: 'Link Form Berlangganan berhasil dikirim ulang' },
+
+    'sales-order-reject/list': { endpoint: `sales-order-reject${search}`, mode: 'flatten', fallbackMessage: 'Daftar sales order reject' },
+    'sales-order-reject/detail': { endpoint: `sales-order-reject/${detailId()}`, mode: 'data', fallbackMessage: 'Detail sales order reject' },
+
+    'status-ont/list': { endpoint: `status-ont${search}`, mode: 'flatten', fallbackMessage: 'Daftar status ONT' },
+    'status-ont/detail': { endpoint: `status-ont/${detailId()}`, mode: 'data', fallbackMessage: 'Detail status ONT' },
+    'status-ont/change-ont': { endpoint: 'status-ont/change-ont', mode: 'data', fallbackMessage: 'SN ONT berhasil diperbarui' },
+    'status-ont/reconfig-preview': { endpoint: `status-ont/reconfig-preview${search}`, mode: 'data', fallbackMessage: 'Preview reconfig ONU berhasil dibuat' },
+    'status-ont/reconfig': { endpoint: 'status-ont/reconfig', mode: 'data', fallbackMessage: 'Reconfig ONU berhasil dijalankan' },
+    'status-ont/restart': { endpoint: 'status-ont/restart', mode: 'data', fallbackMessage: 'Perintah restart ONT berhasil dikirim ke OLT' },
+    'status-ont/redaman-batch': { endpoint: 'status-ont/redaman-batch', mode: 'data', fallbackMessage: 'Redaman ONT berhasil dimuat' },
+
+    'status-pelanggan/list': { endpoint: `status-pelanggan${search}`, mode: 'flatten', fallbackMessage: 'Daftar status pelanggan' },
+    'status-pelanggan/bulk': { endpoint: 'status-pelanggan/bulk', mode: 'flatten', fallbackMessage: 'Status realtime pelanggan' },
+    'potensi-dismantle/list': { endpoint: `potensi-dismantle${search}`, mode: 'flatten', fallbackMessage: 'Daftar potensi dismantle' },
+    'potensi-dismantle/process': { endpoint: 'potensi-dismantle/process', mode: 'data', fallbackMessage: 'Pelanggan berhasil didismantle' },
+    'custom-pesan/list': { endpoint: `custom-pesan${search}`, mode: 'flatten', fallbackMessage: 'Daftar custom pesan' },
+    'custom-pesan/detail': { endpoint: `custom-pesan/detail${search}`, mode: 'data', fallbackMessage: 'Detail custom pesan' },
+    'custom-pesan/recipients': { endpoint: `custom-pesan/recipients${search}`, mode: 'flatten', fallbackMessage: 'Daftar pelanggan penerima' },
+    'custom-pesan/send': { endpoint: 'custom-pesan/send', mode: 'data', fallbackMessage: 'Pesan masuk antrian' },
+    'custom-pesan/process-queue': { endpoint: 'custom-pesan/process-queue', mode: 'data', fallbackMessage: 'Queue custom pesan diproses' },
+    'custom-pesan/delete': { endpoint: 'custom-pesan/delete', mode: 'data', fallbackMessage: 'Riwayat pesan berhasil dihapus' },
+    'paket/list': { endpoint: `paket${search}`, mode: 'flatten', fallbackMessage: 'Daftar paket internet' },
+    'paket/detail': { endpoint: `paket/detail${search}`, mode: 'data', fallbackMessage: 'Detail paket internet' },
+    'paket/add': { endpoint: 'paket/add', mode: 'data', fallbackMessage: 'Paket berhasil ditambahkan' },
+    'paket/update': { endpoint: 'paket/update', mode: 'data', fallbackMessage: 'Paket berhasil diperbarui' },
+    'paket/delete': { endpoint: 'paket/delete', mode: 'data', fallbackMessage: 'Paket berhasil dihapus' },
+    'addon/list': { endpoint: `addon${search}`, mode: 'flatten', fallbackMessage: 'Daftar add on' },
+    'addon/detail': { endpoint: `addon/detail${search}`, mode: 'data', fallbackMessage: 'Detail add on' },
+    'addon/add': { endpoint: 'addon/add', mode: 'data', fallbackMessage: 'Add on berhasil ditambahkan' },
+    'addon/update': { endpoint: 'addon/update', mode: 'data', fallbackMessage: 'Add on berhasil diperbarui' },
+    'addon/delete': { endpoint: 'addon/delete', mode: 'data', fallbackMessage: 'Add on berhasil dihapus' },
+    'profil-mikrotik/list': { endpoint: `profil-mikrotik${search}`, mode: 'flatten', fallbackMessage: 'Daftar profil PPP Mikrotik' },
+    'profil-mikrotik/detail': { endpoint: `profil-mikrotik/detail${search}`, mode: 'data', fallbackMessage: 'Detail profil PPP Mikrotik' },
+    'profil-mikrotik/options': { endpoint: `profil-mikrotik/options${search}`, mode: 'flatten', fallbackMessage: 'Opsi profil PPP Mikrotik' },
+    'profil-mikrotik/add': { endpoint: 'profil-mikrotik/add', mode: 'data', fallbackMessage: 'Profil PPP berhasil ditambahkan' },
+    'profil-mikrotik/update': { endpoint: 'profil-mikrotik/update', mode: 'data', fallbackMessage: 'Profil PPP berhasil diperbarui' },
+    'profil-mikrotik/delete': { endpoint: 'profil-mikrotik/delete', mode: 'data', fallbackMessage: 'Profil PPP berhasil dihapus' },
+    'mikrotik/list': { endpoint: `mikrotik${search}`, mode: 'flatten', fallbackMessage: 'Daftar Mikrotik' },
+    'mikrotik/detail': { endpoint: `mikrotik/detail${search}`, mode: 'data', fallbackMessage: 'Detail Mikrotik' },
+    'mikrotik/options': { endpoint: `mikrotik/options${search}`, mode: 'flatten', fallbackMessage: 'Opsi Mikrotik' },
+    'mikrotik/add': { endpoint: 'mikrotik/add', mode: 'data', fallbackMessage: 'Data Mikrotik berhasil disimpan' },
+    'mikrotik/update': { endpoint: 'mikrotik/update', mode: 'data', fallbackMessage: 'Data Mikrotik berhasil diperbarui' },
+    'mikrotik/delete': { endpoint: 'mikrotik/delete', mode: 'data', fallbackMessage: 'Mikrotik berhasil dihapus' },
+    'mikrotik/status-bulk': { endpoint: 'mikrotik/status-bulk', mode: 'data', fallbackMessage: 'Status router Mikrotik' },
+    'olt/list': { endpoint: `olt${search}`, mode: 'flatten', fallbackMessage: 'Daftar OLT' },
+    'olt/detail': { endpoint: `olt/detail${search}`, mode: 'data', fallbackMessage: 'Detail OLT' },
+    'olt/options': { endpoint: `olt/options${search}`, mode: 'flatten', fallbackMessage: 'Opsi OLT' },
+    'olt/add': { endpoint: 'olt/add', mode: 'data', fallbackMessage: 'OLT berhasil ditambahkan' },
+    'olt/update': { endpoint: 'olt/update', mode: 'data', fallbackMessage: 'OLT berhasil diperbarui' },
+    'olt/delete': { endpoint: 'olt/delete', mode: 'data', fallbackMessage: 'OLT berhasil dihapus' },
+    'card-olt/list': { endpoint: `card-olt${search}`, mode: 'flatten', fallbackMessage: 'Daftar Card OLT' },
+    'card-olt/options': { endpoint: `card-olt/options${search}`, mode: 'flatten', fallbackMessage: 'Opsi Card OLT' },
+    'card-olt/detail': { endpoint: `card-olt/detail${search}`, mode: 'data', fallbackMessage: 'Detail Card OLT' },
+    'card-olt/add': { endpoint: 'card-olt/add', mode: 'data', fallbackMessage: 'Card OLT berhasil ditambahkan' },
+    'card-olt/update': { endpoint: 'card-olt/update', mode: 'data', fallbackMessage: 'Card OLT berhasil diperbarui' },
+    'port-olt/list': { endpoint: `port-olt${search}`, mode: 'flatten', fallbackMessage: 'Daftar Port OLT' },
+    'port-olt/options': { endpoint: `port-olt/options${search}`, mode: 'flatten', fallbackMessage: 'Opsi Port OLT' },
+    'port-olt/detail': { endpoint: `port-olt/detail${search}`, mode: 'data', fallbackMessage: 'Detail Port OLT' },
+    'port-olt/add': { endpoint: 'port-olt/add', mode: 'data', fallbackMessage: 'Port OLT berhasil ditambahkan' },
+    'port-olt/update': { endpoint: 'port-olt/update', mode: 'data', fallbackMessage: 'Port OLT berhasil diperbarui' },
+    'odc/list': { endpoint: `odc${search}`, mode: 'flatten', fallbackMessage: 'Daftar ODC' },
+    'odc/detail': { endpoint: `odc/detail${search}`, mode: 'data', fallbackMessage: 'Detail ODC' },
+    'odc/options': { endpoint: `odc/options${search}`, mode: 'flatten', fallbackMessage: 'Opsi ODC' },
+    'odc/add': { endpoint: 'odc/add', mode: 'data', fallbackMessage: 'ODC berhasil disimpan' },
+    'odc/update': { endpoint: 'odc/update', mode: 'data', fallbackMessage: 'Data ODC berhasil diperbarui' },
+    'odc/delete': { endpoint: 'odc/delete', mode: 'data', fallbackMessage: 'ODC berhasil dihapus' },
+    'splitterodc/list': { endpoint: `splitterodc${search}`, mode: 'flatten', fallbackMessage: 'Daftar splitter ODC' },
+    'splitterodc/detail': { endpoint: `splitterodc/detail${search}`, mode: 'data', fallbackMessage: 'Detail splitter ODC' },
+    'splitterodc/options': { endpoint: `splitterodc/options${search}`, mode: 'flatten', fallbackMessage: 'Opsi splitter ODC' },
+    'splitterodc/odc-options': { endpoint: `splitterodc/odc-options${search}`, mode: 'flatten', fallbackMessage: 'Daftar ODC' },
+    'splitterodc/olt-options': { endpoint: `splitterodc/olt-options${search}`, mode: 'flatten', fallbackMessage: 'Daftar OLT' },
+    'splitterodc/card-options': { endpoint: `splitterodc/card-options${search}`, mode: 'flatten', fallbackMessage: 'Daftar card OLT' },
+    'splitterodc/port-options': { endpoint: `splitterodc/port-options${search}`, mode: 'flatten', fallbackMessage: 'Daftar port OLT' },
+    'splitterodc/add': { endpoint: 'splitterodc/add', mode: 'data', fallbackMessage: 'Splitter ODC berhasil disimpan' },
+    'splitterodc/update': { endpoint: 'splitterodc/update', mode: 'data', fallbackMessage: 'Data splitter ODC berhasil diperbarui' },
+    'splitterodc/delete': { endpoint: 'splitterodc/delete', mode: 'data', fallbackMessage: 'Splitter ODC berhasil dihapus' },
+    'odp/list': { endpoint: `odp${search}`, mode: 'flatten', fallbackMessage: 'Daftar ODP' },
+    'odp/detail': { endpoint: `odp/detail${search}`, mode: 'data', fallbackMessage: 'Detail ODP' },
+    'odp/options': { endpoint: `odp/options${search}`, mode: 'flatten', fallbackMessage: 'Opsi ODP' },
+    'odp/odc-options': { endpoint: `odp/odc-options${search}`, mode: 'flatten', fallbackMessage: 'Daftar ODC' },
+    'odp/splitter-options': { endpoint: `odp/splitter-options${search}`, mode: 'flatten', fallbackMessage: 'Daftar splitter ODC' },
+    'odp/stats': { endpoint: `odp/stats${search}`, mode: 'flatten', fallbackMessage: 'Statistik ODP' },
+    'odp/pelanggan-list': { endpoint: `odp/pelanggan-list${search}`, mode: 'flatten', fallbackMessage: 'Daftar pelanggan ODP' },
+    'odp/add': { endpoint: 'odp/add', mode: 'data', fallbackMessage: 'Data ODP berhasil disimpan' },
+    'odp/update': { endpoint: 'odp/update', mode: 'data', fallbackMessage: 'Data ODP berhasil diperbarui' },
+    'odp/delete': { endpoint: 'odp/delete', mode: 'data', fallbackMessage: 'Data ODP berhasil dipindahkan ke tempat sampah' },
+
+    'work-order/list': { endpoint: `tiket-baru${search}`, mode: 'flatten', fallbackMessage: 'Daftar Tiket Baru' },
+    'work-order/detail': { endpoint: `tiket-baru/${detailId()}`, mode: 'data', fallbackMessage: 'Detail Tiket Baru' },
+    'work-order/activation-options': { endpoint: `work-order/activation-options${search}`, mode: 'data', fallbackMessage: 'Opsi aktivasi IKR' },
+    'work-order/activate': { endpoint: 'work-order/activate', mode: 'data', fallbackMessage: 'Aktivasi IKR berhasil disimpan' },
+    'work-order/submit-eviden': { endpoint: 'work-order/submit-eviden', mode: 'data', fallbackMessage: 'Eviden IKR berhasil disimpan' },
+    'work-order/eviden-detail': { endpoint: `work-order/eviden-detail${search}`, mode: 'data', fallbackMessage: 'Detail eviden IKR' },
+    'work-order/approve-eviden': { endpoint: 'work-order/approve-eviden', mode: 'data', fallbackMessage: 'IKR berhasil di-approve' },
+    'work-order/reject-eviden': { endpoint: 'work-order/reject-eviden', mode: 'data', fallbackMessage: 'Eviden IKR berhasil ditolak' },
+    'work-order/push-olt-preview': { endpoint: `work-order/push-olt-preview${search}`, mode: 'data', fallbackMessage: 'Preview command OLT berhasil dibuat' },
+    'work-order/push-olt': { endpoint: 'work-order/push-olt', mode: 'data', fallbackMessage: 'Push OLT berhasil dikirim' },
+    'work-order/pelanggan-options': { endpoint: `tiket-baru/pelanggan-options${search}`, mode: 'data', fallbackMessage: 'Daftar pelanggan aktif' },
+    'work-order/teknisi-options': { endpoint: `tiket-baru/teknisi-options${search}`, mode: 'data', fallbackMessage: 'Daftar teknisi' },
+    'work-order/add': { endpoint: 'tiket-baru/add', mode: 'data', fallbackMessage: 'Tiket berhasil ditambahkan' },
+    'work-order/process': { endpoint: 'tiket-baru/process', mode: 'data', fallbackMessage: 'Tiket berhasil diproses' },
+
+    'work-order-proses/list': { endpoint: `tiket-proses${search}`, mode: 'flatten', fallbackMessage: 'Daftar Tiket Proses' },
+    'work-order-proses/detail': { endpoint: `tiket-proses/${detailId()}`, mode: 'data', fallbackMessage: 'Detail Tiket Proses' },
+    'work-order-proses/approve': { endpoint: 'tiket-proses/approve', mode: 'data', fallbackMessage: 'Tiket berhasil di-close' },
+    'work-order-proses/reject-approval': { endpoint: 'tiket-proses/reject-approval', mode: 'data', fallbackMessage: 'Eviden Tiket berhasil ditolak' },
+    'work-order-proses/soho-tif-activation-options': { endpoint: `tiket-proses/soho-tif-activation-options${search}`, mode: 'data', fallbackMessage: 'Opsi aktivasi SOHO Bitstream' },
+    'work-order-proses/close': { endpoint: 'tiket-proses/close', mode: 'data', fallbackMessage: 'Tiket berhasil dikirim untuk approval' },
+
+    'work-order-selesai/list': { endpoint: `tiket-selesai${search}`, mode: 'flatten', fallbackMessage: 'Daftar Tiket Selesai' },
+    'work-order-selesai/detail': { endpoint: `tiket-selesai/${detailId()}`, mode: 'data', fallbackMessage: 'Detail Tiket Selesai' }
+  };
+
+  return mappings[legacyKey] || null;
+}
+
+async function performGoApiRequest(requestUrl, init, mapping) {
+  const targetUrl = `${toAbsoluteApiBase()}/${mapping.endpoint}`;
+  const nextInit = {
+    ...init,
+    credentials: 'include',
+    headers: new Headers(init?.headers || {})
+  };
+  nextInit.headers.set('Accept', 'application/json');
+
+  if (mapping.mode === 'login') {
+    try {
+      const parsed = typeof nextInit.body === 'string' ? JSON.parse(nextInit.body || '{}') : {};
+      nextInit.body = JSON.stringify({
+        ...parsed,
+        app_name: parsed.app_name || 'web_baru',
+        device_id: parsed.device_id || 'browser-web-baru'
+      });
+      nextInit.headers.set('Content-Type', 'application/json');
+    } catch (error) {}
+  }
+
+  const response = await window.__webBaruNativeFetch(targetUrl, nextInit);
+  const json = await response.json().catch(() => null);
+
+  if (mapping.mode === 'session') {
+    if (response.status === 401) {
+      clearAppSession();
+      return buildJsonResponse({
+        success: true,
+        message: 'Status sesi',
+        data: {
+          authenticated: false,
+          user: {},
+          expires_at: ''
+        }
+      }, 200);
+    }
+    if (!response.ok || !json || json.success === false) {
+      return buildJsonResponse(normalizeErrorPayload(json, 'Gagal membaca status sesi'), response.status || 500);
+    }
+    setAppSessionFromUser(json.data || {});
+    return buildJsonResponse({
+      success: true,
+      message: 'Status sesi',
+      data: {
+        authenticated: true,
+        user: json.data || {},
+        expires_at: ''
+      }
+    }, 200);
+  }
+
+  if (mapping.mode === 'logout') {
+    clearAppSession();
+  }
+
+  if (!response.ok || !json || json.success === false) {
+    if (response.status === 401) {
+      clearAppSession();
+    }
+    return buildJsonResponse(normalizeErrorPayload(json, mapping.fallbackMessage), response.status || 500);
+  }
+
+  if (mapping.mode === 'login') {
+    setAppSessionFromUser(json.data?.user || {});
+    return buildJsonResponse({
+      success: true,
+      message: String(json.message || mapping.fallbackMessage || 'Login berhasil'),
+      data: {
+        user: json.data?.user || {},
+        expires_at: String(json.data?.expires_at || '')
+      }
+    }, response.status || 200);
+  }
+
+  if (mapping.mode === 'flatten') {
+    return buildJsonResponse(normalizeFlattenPayload(json, mapping.fallbackMessage), response.status || 200);
+  }
+
+  return buildJsonResponse(normalizeDataPayload(json, mapping.fallbackMessage), response.status || 200);
+}
+
+export function installWebBaruApiBridge() {
+  if (window.__webBaruApiBridgeInstalled) return;
+  window.__webBaruApiBridgeInstalled = true;
+  window.__webBaruNativeFetch = window.fetch.bind(window);
+  window.fetch = async function webBaruFetchBridge(input, init = {}) {
+    const rawUrl = input instanceof Request ? input.url : input;
+    const requestUrl = new URL(String(rawUrl), window.location.href);
+    const mapping = mapLegacyApiRequest(requestUrl);
+    if (!mapping) {
+      return window.__webBaruNativeFetch(input, init);
+    }
+    const requestInit = input instanceof Request
+      ? {
+          method: input.method,
+          headers: input.headers,
+          body: init.body !== undefined ? init.body : (input.method === 'GET' || input.method === 'HEAD' ? undefined : await input.clone().blob()),
+          credentials: init.credentials || input.credentials,
+          mode: init.mode || input.mode,
+          cache: init.cache || input.cache,
+          redirect: init.redirect || input.redirect,
+          referrer: init.referrer || input.referrer
+        }
+      : init;
+    return performGoApiRequest(requestUrl, requestInit, mapping);
+  };
+}
+
+export async function fetchWebBaruSession() {
+  installWebBaruApiBridge();
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timeoutId = controller ? window.setTimeout(() => controller.abort(), 10000) : 0;
+  const response = await fetch('./api/session', {
+    method: 'GET',
+    credentials: 'include',
+    headers: { Accept: 'application/json' },
+    signal: controller ? controller.signal : undefined
+  }).catch(() => null);
+  if (timeoutId) window.clearTimeout(timeoutId);
+  if (!response) {
+    clearAppSession();
+    return { authenticated: false, user: {}, error: true };
+  }
+  const json = await response.json().catch(() => null);
+  const sessionData = json?.data || {};
+  if (!json || json.success === false || !sessionData.authenticated) {
+    clearAppSession();
+    return { authenticated: false, user: {}, error: !json };
+  }
+  setAppSessionFromUser(sessionData.user || {});
+  return { authenticated: true, user: sessionData.user || {}, error: false };
+}
+
+export async function ensureWebBaruAuth() {
+  return fetchWebBaruSession();
+}
+
+export function getWebBaruApiBase() {
+  return toAbsoluteApiBase();
+}

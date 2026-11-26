@@ -1,0 +1,222 @@
+const ReactLib = window.React;
+const h = ReactLib.createElement;
+
+const MONTHS = [
+  { value: 1, label: 'Januari' },
+  { value: 2, label: 'Februari' },
+  { value: 3, label: 'Maret' },
+  { value: 4, label: 'April' },
+  { value: 5, label: 'Mei' },
+  { value: 6, label: 'Juni' },
+  { value: 7, label: 'Juli' },
+  { value: 8, label: 'Agustus' },
+  { value: 9, label: 'September' },
+  { value: 10, label: 'Oktober' },
+  { value: 11, label: 'November' },
+  { value: 12, label: 'Desember' }
+];
+const BULLET = '\u2022';
+
+function toScore(value) {
+  return Number(value || 0).toFixed(2);
+}
+
+function toPercent(value) {
+  return `${Number(value || 0).toFixed(2)}%`;
+}
+
+function categoryStyle(category) {
+  const value = String(category || '').toLowerCase();
+  if (value === 'sangat baik') return { background: '#dcfce7', color: '#166534' };
+  if (value === 'baik') return { background: '#dbeafe', color: '#1d4ed8' };
+  if (value === 'cukup') return { background: '#fef3c7', color: '#a16207' };
+  if (value === 'kurang') return { background: '#ffedd5', color: '#c2410c' };
+  return { background: '#fee2e2', color: '#b91c1c' };
+}
+
+function categoryTooltip(extraMessage = '') {
+  const lines = [
+    'Rentang kategori KPI:',
+    '90-100 = Sangat Baik',
+    '75-89.99 = Baik',
+    '60-74.99 = Cukup',
+    '40-59.99 = Kurang',
+    '< 40 = Sangat Kurang'
+  ];
+  const extra = String(extraMessage || '').trim();
+  if (extra) lines.push('', extra);
+  return lines.join('\n');
+}
+
+function summaryCard(label, value, color, bg) {
+  return h('div', { style: { border: '1px solid #e2e8f0', borderRadius: '14px', padding: '16px', background: '#fff' } }, [
+    h('div', { style: { fontSize: '12px', fontWeight: '700', color: '#64748b', textTransform: 'uppercase', letterSpacing: '.04em' } }, label),
+    h('div', { style: { marginTop: '10px', display: 'inline-flex', alignItems: 'center', padding: '8px 12px', borderRadius: '999px', background: bg, color, fontSize: '20px', fontWeight: '800' } }, String(value))
+  ]);
+}
+
+export function TeknisiProductivityPage({ refreshTick = 0 }) {
+  const nowRef = ReactLib.useRef(new Date());
+  const now = nowRef.current;
+  const [filters, setFilters] = ReactLib.useState({
+    month: now.getMonth() + 1,
+    year: now.getFullYear(),
+    cabang: ''
+  });
+  const [state, setState] = ReactLib.useState({
+    status: 'loading',
+    summary: {},
+    rows: [],
+    warnings: [],
+    periodLabel: '',
+    cabangList: [],
+    cabangLoaded: false,
+    message: ''
+  });
+
+  const load = ReactLib.useCallback(async (nextFilters, options = {}) => {
+    const silent = !!options.silent;
+    setState((current) => ({ ...current, status: silent ? current.status : 'loading', message: silent ? current.message : '' }));
+
+    const params = new URLSearchParams({
+      month: String(nextFilters.month || now.getMonth() + 1),
+      year: String(nextFilters.year || now.getFullYear()),
+      cabang: String(nextFilters.cabang || ''),
+      include_cabang_list: state.cabangLoaded ? '0' : '1'
+    });
+    const response = await fetch(`./api/finance-report/teknisi-productivity?${params.toString()}`, {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json' }
+    }).catch(() => null);
+
+    if (!response) {
+      setState((current) => ({ ...current, status: 'error', message: 'Kesalahan koneksi saat memuat produktivitas teknisi.' }));
+      return;
+    }
+
+    const json = await response.json().catch(() => null);
+    if (!response.ok || !json || json.success === false) {
+      setState((current) => ({ ...current, status: response.status === 401 ? 'unauthorized' : 'error', message: json?.message || 'Gagal memuat produktivitas teknisi.' }));
+      return;
+    }
+
+    setState((current) => ({
+      ...current,
+      status: 'ready',
+      summary: json.summary || {},
+      rows: Array.isArray(json.data) ? json.data : [],
+      warnings: Array.isArray(json.warnings) ? json.warnings : [],
+      periodLabel: String(json.filters?.period_label || ''),
+      cabangList: state.cabangLoaded ? current.cabangList : (Array.isArray(json.cabangList) ? json.cabangList : []),
+      cabangLoaded: state.cabangLoaded || Array.isArray(json.cabangList),
+      message: ''
+    }));
+  }, [state.cabangLoaded, now]);
+
+  ReactLib.useEffect(() => {
+    load(filters);
+  }, [load, filters.month, filters.year, filters.cabang]);
+
+  ReactLib.useEffect(() => {
+    if (!refreshTick) return;
+    load(filters, { silent: true });
+  }, [refreshTick]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  if (state.status === 'unauthorized') {
+    return h('div', { className: 'error-state' }, [h('h3', null, 'Sesi berakhir'), h('p', null, 'Silakan login ulang.')]);
+  }
+
+  const summary = state.summary || {};
+  const yearNow = now.getFullYear();
+  const years = [];
+  for (let year = yearNow - 4; year <= yearNow + 1; year += 1) years.push(year);
+  const warningText = state.warnings.length ? ` ${BULLET} Warning: ${state.warnings.join(' | ')}` : '';
+  const metaText = `Periode ${state.periodLabel || '-'} ${BULLET} Total Tugas ditampilkan sebagai konteks beban kerja ${BULLET} KPI Score teknisi hanya dihitung dari detail scheme KPI aktif${warningText}`;
+
+  let bodyRows;
+  if (state.status === 'loading') {
+    bodyRows = [h('tr', { key: 'loading' }, [h('td', { colSpan: 6, style: { textAlign: 'center', padding: '40px', color: '#64748b' } }, 'Memuat produktivitas...')])];
+  } else if (state.status === 'error') {
+    bodyRows = [h('tr', { key: 'error' }, [h('td', { colSpan: 9, style: { textAlign: 'center', padding: '40px', color: '#dc2626' } }, state.message || 'Gagal memuat produktivitas teknisi')])];
+  } else if (!state.rows.length) {
+    bodyRows = [h('tr', { key: 'empty' }, [h('td', { colSpan: 9, style: { textAlign: 'center', padding: '40px' } }, 'Belum ada data produktivitas pada periode ini.')])];
+  } else {
+    bodyRows = state.rows.map((row, index) => {
+      const hasConfigError = String(row.config_error || '').trim() !== '';
+      return h('tr', { key: `${row.teknisi_id || index}` }, [
+        h('td', { style: { textAlign: 'center', padding: '12px' } }, String(index + 1)),
+        h('td', { style: { padding: '12px', fontWeight: '700' } }, row.nama_teknisi || '-'),
+        h('td', { style: { padding: '12px' } }, h('span', {
+          title: row.config_error || '',
+          style: {
+            display: 'inline-flex',
+            alignItems: 'center',
+            padding: '4px 10px',
+            borderRadius: '999px',
+            ...(hasConfigError ? { background: '#fee2e2', color: '#b91c1c' } : { background: '#eef2ff', color: '#4338ca' }),
+            fontSize: '12px',
+            fontWeight: '700'
+          }
+        }, row.kpi_scheme || 'Belum Dipetakan')),
+        h('td', { style: { textAlign: 'center', padding: '12px' } }, String(Number(row.total_tugas || 0))),
+        h('td', { style: { textAlign: 'center', padding: '12px' } }, String(Number(row.wo_proses || 0))),
+        h('td', { style: { textAlign: 'center', padding: '12px' } }, String(Number(row.wo_selesai || 0))),
+        h('td', { style: { textAlign: 'center', padding: '12px' } }, toScore(row.rata_rata_jam)),
+        h('td', { style: { textAlign: 'center', padding: '12px', fontWeight: '700', color: hasConfigError ? '#b91c1c' : '#4338ca' } }, hasConfigError ? 'Config Error' : toScore(row.kpi_score)),
+        h('td', { style: { textAlign: 'center', padding: '12px' } }, h('span', {
+          className: 'ui-tooltip',
+          'data-tooltip': categoryTooltip(row.config_error || ''),
+          style: {
+            display: 'inline-flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            minWidth: '92px',
+            padding: '4px 10px',
+            borderRadius: '999px',
+            fontSize: '12px',
+            fontWeight: '700',
+            ...categoryStyle(row.kpi_category)
+          }
+        }, row.kpi_category || '-'))
+      ]);
+    });
+  }
+
+  return h('div', { className: 'section-card fade-in' }, [
+    h('div', { className: 'sc-head', style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px', flexWrap: 'wrap' } }, [
+      h('div', null, [
+        h('div', { className: 'sc-title' }, 'Produktivitas Teknisi'),
+        h('div', { className: 'sc-sub' }, 'WO yang diproses dan diselesaikan per teknisi')
+      ]),
+      h('div', { className: 'teknisi-filter-row' }, [
+        h('select', { className: 'sales-select teknisi-filter-month', value: String(filters.month), onChange: (event) => setFilters((current) => ({ ...current, month: Number(event.target.value || current.month) })) }, MONTHS.map((month) => h('option', { value: String(month.value), key: month.value }, month.label))),
+        h('select', { className: 'sales-select teknisi-filter-year', value: String(filters.year), onChange: (event) => setFilters((current) => ({ ...current, year: Number(event.target.value || current.year) })) }, years.map((year) => h('option', { value: String(year), key: year }, String(year)))),
+        h('select', { className: 'sales-select teknisi-filter-branch', value: String(filters.cabang), onChange: (event) => setFilters((current) => ({ ...current, cabang: event.target.value || '' })) }, [
+          h('option', { value: '' }, 'Semua Cabang'),
+          ...(state.cabangList || []).map((item) => h('option', { value: String(item.id || ''), key: item.id || item.nama }, item.nama || '-'))
+        ])
+      ])
+    ]),
+    h('div', { style: { padding: '20px' } }, [
+      h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(170px,1fr))', gap: '14px', marginBottom: '18px' } },
+        state.status === 'error'
+          ? []
+          : [
+              summaryCard('Total Teknisi', Number(summary.total_teknisi || 0), '#1d4ed8', '#dbeafe'),
+              summaryCard('Total Tugas', Number(summary.total_tugas || 0), '#7c3aed', '#ede9fe'),
+              summaryCard('WO Selesai', Number(summary.wo_selesai || 0), '#16a34a', '#dcfce7'),
+              summaryCard('Completion Rate', toPercent(summary.completion_rate), '#0f766e', '#ccfbf1'),
+              summaryCard('Rata-rata Jam', toScore(summary.rata_rata_jam), '#b45309', '#fef3c7'),
+              summaryCard('Rata-rata KPI', toScore(summary.avg_kpi_score), '#4338ca', '#e0e7ff')
+            ]),
+      h('div', { style: { marginBottom: '12px', fontSize: '12px', color: '#64748b' } }, state.status === 'ready' ? metaText : ''),
+      h('div', { style: { overflow: 'auto', maxHeight: '520px' } }, [
+        h('table', { className: 'table' }, [
+          h('thead', null, h('tr', null, ['No', 'Teknisi', 'Scheme KPI', 'Total Tugas', 'WO Proses', 'WO Selesai', 'Rata-rata Jam', 'KPI Score', 'Kategori'].map((label) => h('th', { key: label }, label)))),
+          h('tbody', null, bodyRows)
+        ])
+      ])
+    ])
+  ]);
+}

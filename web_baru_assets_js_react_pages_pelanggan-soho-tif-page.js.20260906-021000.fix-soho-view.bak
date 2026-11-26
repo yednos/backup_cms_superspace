@@ -1,0 +1,391 @@
+import { getConfiguredApiBase } from '../config.js?v=20260420-0940';
+
+const ReactLib = window.React;
+const h = ReactLib.createElement;
+
+function buildPaginationItems(currentPage, totalPage) {
+  const page = Math.max(1, Number(currentPage || 1));
+  const total = Math.max(1, Number(totalPage || 1));
+  const items = [];
+  if (total <= 7) {
+    for (let current = 1; current <= total; current += 1) items.push(current);
+    return items;
+  }
+  items.push(1);
+  let start = Math.max(2, page - 1);
+  let end = Math.min(total - 1, page + 1);
+  if (page <= 4) {
+    start = 2;
+    end = 4;
+  }
+  if (page >= total - 3) {
+    start = total - 3;
+    end = total - 1;
+  }
+  if (start > 2) items.push('ellipsis-left');
+  for (let current = start; current <= end; current += 1) items.push(current);
+  if (end < total - 1) items.push('ellipsis-right');
+  items.push(total);
+  return items;
+}
+
+function textValue(value) {
+  const raw = String(value ?? '').trim();
+  return raw || '-';
+}
+
+function formatDate(value) {
+  const raw = String(value || '').trim();
+  if (!raw) return '-';
+  const date = new Date(raw.length <= 10 ? `${raw}T00:00:00` : raw);
+  if (Number.isNaN(date.getTime())) return raw;
+  return new Intl.DateTimeFormat('id-ID', { day: '2-digit', month: 'long', year: 'numeric' }).format(date);
+}
+
+function iconMarkup(svg) {
+  return h('span', { className: 'sales-icon-glyph', dangerouslySetInnerHTML: { __html: svg } });
+}
+
+function iconDetail() {
+  return '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z"></path><circle cx="12" cy="12" r="3"></circle></svg>';
+}
+
+function iconContract() {
+  return '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M14 2H6a2 2 0 0 0-2 2v16l4-2 4 2 4-2 4 2V8z"></path><path d="M14 2v6h6"></path><path d="M8 13h8"></path><path d="M8 17h5"></path></svg>';
+}
+
+function actionButton(title, className, svg, onClick, key, disabled = false) {
+  return h('span', { className: 'ui-tooltip', 'data-tooltip': title || '', key }, [
+    h('button', {
+      type: 'button',
+      className: disabled ? `${className} is-disabled` : className,
+      onClick: disabled ? undefined : onClick,
+      disabled
+    }, iconMarkup(svg))
+  ]);
+}
+
+function statusBadge(row) {
+  const label = textValue(row?.status_label);
+  const lower = label.toLowerCase();
+  let style = { background: '#e2e8f0', color: '#475569' };
+  if (lower.includes('aktif')) style = { background: '#dcfce7', color: '#15803d' };
+  if (lower.includes('proses') || lower.includes('tiket') || lower.includes('validasi') || lower.includes('registrasi')) style = { background: '#fef3c7', color: '#b45309' };
+  if (lower.includes('berhenti') || lower.includes('batal')) style = { background: '#fee2e2', color: '#dc2626' };
+  return h('span', { className: 'sales-badge', style }, label);
+}
+
+function signatureBadge(status, signedAt) {
+  const normalized = String(status || '').trim().toLowerCase();
+  if (normalized === 'signed') {
+    return h('span', { className: 'sales-badge', style: { background: '#dcfce7', color: '#15803d' } }, `Signed ${formatDate(signedAt)}`);
+  }
+  return h('span', { className: 'sales-badge', style: { background: '#fef3c7', color: '#b45309' } }, normalized ? normalized : 'Belum Signed');
+}
+
+function detailItem(label, value, key) {
+  return h('div', { className: 'sales-detail-item', key: key || label }, [
+    h('div', { className: 'sales-detail-label', key: 'label' }, label),
+    h('div', { className: 'sales-detail-value', key: 'value' }, textValue(value))
+  ]);
+}
+
+function DetailModal({ data, loading, onClose, onPreviewContract }) {
+  const detail = data || {};
+  return h('div', { className: 'modal-backdrop', onClick: onClose }, [
+    h('div', {
+      className: 'modal-card modal-card-wide',
+      onClick: (event) => event.stopPropagation(),
+      key: 'card'
+    }, [
+      h('div', { className: 'modal-head', key: 'head' }, [
+        h('div', { key: 'copy' }, [
+          h('div', { className: 'modal-title', key: 'title' }, 'Detail SOHO Bitstream'),
+          h('div', { className: 'modal-sub', key: 'sub' }, textValue(detail.nama_company || detail.id_pelanggan || detail.id_soho_tif))
+        ]),
+        h('button', { className: 'modal-close', type: 'button', onClick: onClose, key: 'close' }, 'X')
+      ]),
+      h('div', { className: 'modal-body', key: 'body' }, loading
+        ? h('div', { className: 'loading-state' }, [
+          h('div', { className: 'loading-spinner', key: 'spinner' }),
+          h('div', { className: 'loading-copy', key: 'copy' }, [
+            h('strong', { key: 'title' }, 'Loading'),
+            h('span', { key: 'sub' }, 'Mengambil detail pelanggan.')
+          ])
+        ])
+        : [
+          h('div', { className: 'sales-detail-grid', key: 'info' }, [
+            detailItem('Cabang', detail.nama_cabang),
+            detailItem('ID Pelanggan', detail.id_pelanggan),
+            detailItem('Nama Company', detail.nama_company),
+            detailItem('PIC', detail.pic),
+            detailItem('Alamat Instalasi', detail.alamat),
+            detailItem('Koordinat', detail.koordinat),
+            detailItem('Email', detail.email),
+            detailItem('Telp/WA', detail.no_telp),
+            detailItem('WA Alternatif', detail.no_wa_alternatif),
+            detailItem('NPWP', detail.npwp),
+            detailItem('Paket', detail.nama_paket || detail.paket),
+            detailItem('Marketing', detail.nama_marketing),
+            detailItem('Sales Code', detail.username_marketing),
+            detailItem('Tanggal Daftar', formatDate(detail.tgl_daftar)),
+            detailItem('Tanggal Aktif', formatDate(detail.tgl_aktif)),
+            detailItem('Jatuh Tempo', detail.jatuh_tempo)
+          ]),
+          h('div', { className: 'section-label', style: { marginTop: '18px' }, key: 'service-label' }, 'Data Layanan'),
+          h('div', { className: 'sales-detail-grid', key: 'service' }, [
+            detailItem('Nomor Kontrak', detail.nomor_kontrak),
+            detailItem('Nomor PO', detail.nomor_po),
+            detailItem('Order ID', detail.id_order_tif),
+            detailItem('Domain', detail.domain_tif),
+            detailItem('Username', detail.username_tif),
+            detailItem('Password', detail.password_tif),
+            detailItem('SVLAN', detail.svlan_tif),
+            detailItem('CVLAN', detail.cvlan_tif),
+            detailItem('OLT', detail.olt_tif),
+            detailItem('SN ONT', detail.sn_ont_tif),
+            detailItem('Mikrotik', detail.nama_mikrotik || detail.mikrotik),
+            detailItem('Profil Mikrotik', detail.nama_profil || detail.profil)
+          ]),
+          h('div', { className: 'section-label', style: { marginTop: '18px' }, key: 'sign-label' }, 'Status Tanda Tangan'),
+          h('div', { className: 'sales-detail-grid', key: 'sign' }, [
+            h('div', { className: 'sales-detail-item', key: 'fb' }, [
+              h('div', { className: 'sales-detail-label', key: 'label' }, 'Form Berlangganan'),
+              h('div', { className: 'sales-detail-value', key: 'value' }, signatureBadge(detail.fb_status, detail.fb_signed_at))
+            ]),
+            h('div', { className: 'sales-detail-item', key: 'po' }, [
+              h('div', { className: 'sales-detail-label', key: 'label' }, 'PO Provider'),
+              h('div', { className: 'sales-detail-value', key: 'value' }, signatureBadge(detail.po_status, detail.po_signed_at))
+            ])
+          ]),
+          detail.can_preview_contract ? h('div', { className: 'sales-modal-actions', style: { marginTop: '18px' }, key: 'actions' }, [
+            h('button', { className: 'btn btn-primary', type: 'button', onClick: () => onPreviewContract(detail) }, 'Cetak Kontrak')
+          ]) : null
+        ])
+    ])
+  ]);
+}
+
+function ContractPreviewModal({ url, loading, onClose, onLoaded }) {
+  const iframeRef = ReactLib.useRef(null);
+  const handlePrint = ReactLib.useCallback(() => {
+    const frameWindow = iframeRef.current?.contentWindow;
+    if (!frameWindow) return;
+    frameWindow.focus();
+    frameWindow.print();
+  }, []);
+
+  return h('div', { className: 'modal-backdrop', onClick: onClose }, [
+    h('div', {
+      className: 'modal-card',
+      style: { width: 'min(1180px, calc(100vw - 24px))', maxWidth: '1180px', maxHeight: 'calc(100vh - 24px)', overflow: 'hidden' },
+      onClick: (event) => event.stopPropagation(),
+      key: 'card'
+    }, [
+      h('div', { className: 'modal-head', key: 'head' }, [
+        h('div', { key: 'copy' }, [
+          h('div', { className: 'modal-title', key: 'title' }, 'Preview Kontrak Berlangganan'),
+          h('div', { className: 'modal-sub', key: 'sub' }, 'Kontrak dibuka di dalam aplikasi')
+        ]),
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px' }, key: 'actions' }, [
+          h('button', { className: 'btn btn-primary', type: 'button', onClick: handlePrint, key: 'print' }, 'Print / Simpan PDF'),
+          h('button', { className: 'modal-close', type: 'button', onClick: onClose, key: 'close' }, 'X')
+        ])
+      ]),
+      h('div', { className: 'modal-body', style: { paddingTop: '12px', overflow: 'hidden' }, key: 'body' }, [
+        loading ? h('div', { className: 'loading-state', style: { marginBottom: '10px' }, key: 'loading' }, [
+          h('div', { className: 'loading-spinner', key: 'spinner' }),
+          h('div', { className: 'loading-copy', key: 'copy' }, [
+            h('strong', { key: 'title' }, 'Loading'),
+            h('span', { key: 'sub' }, 'Menyiapkan preview kontrak.')
+          ])
+        ]) : null,
+        h('div', { style: { border: '1px solid #dbe5f4', borderRadius: '12px', overflow: 'hidden', background: '#fff' }, key: 'frame-wrap' }, [
+          h('iframe', {
+            ref: iframeRef,
+            title: 'Kontrak Berlangganan Netsmile SOHO',
+            src: url || 'about:blank',
+            onLoad: onLoaded,
+            style: { width: '100%', height: 'calc(100vh - 170px)', border: '0', display: 'block' },
+            key: 'frame'
+          })
+        ])
+      ])
+    ])
+  ]);
+}
+
+export function PelangganSohoTIFPage({ refreshTick }) {
+  const [rows, setRows] = ReactLib.useState([]);
+  const [cabangs, setCabangs] = ReactLib.useState([]);
+  const [loading, setLoading] = ReactLib.useState(false);
+  const [error, setError] = ReactLib.useState('');
+  const [filters, setFilters] = ReactLib.useState({ page: 1, limit: 10, search: '', cabang: '', status: '' });
+  const [meta, setMeta] = ReactLib.useState({ page: 1, totalPage: 1, totalData: 0 });
+  const [detailModal, setDetailModal] = ReactLib.useState({ open: false, loading: false, data: null });
+  const [contractModal, setContractModal] = ReactLib.useState({ open: false, loading: false, url: '' });
+  const apiBase = ReactLib.useMemo(() => getConfiguredApiBase(), []);
+
+  const fetchRows = ReactLib.useCallback(async () => {
+    setLoading(true);
+    setError('');
+    const params = new URLSearchParams();
+    params.set('page', String(filters.page || 1));
+    params.set('limit', String(filters.limit || 10));
+    if (filters.search) params.set('search', filters.search);
+    if (filters.cabang) params.set('cabang', filters.cabang);
+    if (filters.status) params.set('status', filters.status);
+    try {
+      const response = await fetch(`./api/pelanggan-soho-tif/list?${params.toString()}`);
+      const json = await response.json();
+      if (!response.ok || json?.success === false) throw new Error(json?.message || 'Gagal memuat pelanggan SOHO Bitstream');
+      setRows(Array.isArray(json.data) ? json.data : []);
+      setCabangs(Array.isArray(json.cabangs) ? json.cabangs : []);
+      setMeta({
+        page: Number(json.page || filters.page || 1),
+        totalPage: Math.max(1, Number(json.totalPage || 1)),
+        totalData: Number(json.totalData || 0)
+      });
+    } catch (err) {
+      setError(err?.message || 'Gagal memuat pelanggan SOHO Bitstream');
+    } finally {
+      setLoading(false);
+    }
+  }, [filters]);
+
+  ReactLib.useEffect(() => {
+    fetchRows();
+  }, [fetchRows, refreshTick]);
+
+  const updateFilter = (key, value) => {
+    setFilters((current) => ({ ...current, [key]: value, page: key === 'page' ? value : 1 }));
+  };
+
+  const openDetail = async (row) => {
+    setDetailModal({ open: true, loading: true, data: row });
+    try {
+      const id = row?.id_soho_tif || row?.id_pelanggan || '';
+      const response = await fetch(`./api/pelanggan-soho-tif/detail?id_soho_tif=${encodeURIComponent(String(id))}`);
+      const json = await response.json();
+      if (!response.ok || json?.success === false) throw new Error(json?.message || 'Gagal mengambil detail pelanggan');
+      setDetailModal({ open: true, loading: false, data: json.data || json || row });
+    } catch (err) {
+      setDetailModal({ open: true, loading: false, data: { ...row, detail_error: err?.message || 'Gagal mengambil detail pelanggan' } });
+    }
+  };
+
+  const openContract = (row) => {
+    const id = row?.id_soho_tif || row?.id_pelanggan || '';
+    const url = `${apiBase}/sales-order/soho-tif-contract-preview?id_soho_tif=${encodeURIComponent(String(id))}&embed=1`;
+    setContractModal({ open: true, loading: true, url });
+  };
+
+  return h('div', { className: 'panel-card sales-order-card' }, [
+    h('div', { className: 'panel-card-header', key: 'head' }, [
+      h('div', { key: 'title' }, [
+        h('h2', null, 'SOHO Bitstream'),
+        h('p', null, 'Database pelanggan Netsmile SOHO Bitstream.')
+      ])
+    ]),
+    h('div', { className: 'table-toolbar', key: 'toolbar' }, [
+      h('input', {
+        key: 'search',
+        value: filters.search,
+        placeholder: 'Cari ID / company / PIC / username / SN ONT...',
+        onChange: (event) => updateFilter('search', event.target.value)
+      }),
+      h('select', {
+        key: 'limit',
+        value: String(filters.limit),
+        onChange: (event) => setFilters((current) => ({ ...current, limit: Number(event.target.value || 10), page: 1 }))
+      }, [10, 25, 50, 100].map((value) => h('option', { key: value, value: String(value) }, String(value)))),
+      h('select', {
+        key: 'cabang',
+        value: filters.cabang,
+        onChange: (event) => updateFilter('cabang', event.target.value)
+      }, [
+        h('option', { key: 'all', value: '' }, 'Semua Cabang'),
+        ...cabangs.map((item) => h('option', { key: item.id_cabang, value: String(item.id_cabang || '') }, item.nama_cabang || '-'))
+      ]),
+      h('select', {
+        key: 'status',
+        value: filters.status,
+        onChange: (event) => updateFilter('status', event.target.value)
+      }, [
+        h('option', { key: 'all', value: '' }, 'Semua Status'),
+        h('option', { key: 'aktif', value: 'aktif' }, 'Aktif'),
+        h('option', { key: 'proses', value: 'proses' }, 'Proses'),
+        h('option', { key: 'berhenti', value: 'berhenti' }, 'Berhenti')
+      ])
+    ]),
+    error ? h('div', { className: 'alert alert-error', key: 'error' }, error) : null,
+    h('div', { className: 'table-wrap', key: 'table' }, [
+      h('table', { className: 'data-table' }, [
+        h('thead', { key: 'thead' }, h('tr', null, [
+          h('th', null, 'No'),
+          h('th', null, 'Cabang'),
+          h('th', null, 'ID Pelanggan'),
+          h('th', null, 'Nama Company'),
+          h('th', null, 'PIC'),
+          h('th', null, 'Paket'),
+          h('th', null, 'Username'),
+          h('th', null, 'SN ONT'),
+          h('th', null, 'Tgl Aktif'),
+          h('th', null, 'Status'),
+          h('th', null, 'Action')
+        ])),
+        h('tbody', { key: 'tbody' }, loading
+          ? [h('tr', { key: 'loading' }, h('td', { colSpan: 11, className: 'empty-cell' }, 'Memuat data...'))]
+          : rows.length === 0
+            ? [h('tr', { key: 'empty' }, h('td', { colSpan: 11, className: 'empty-cell' }, 'Belum ada data pelanggan SOHO Bitstream.'))]
+            : rows.map((row, index) => h('tr', { key: row.id_soho_tif || `${row.id_pelanggan}-${index}` }, [
+              h('td', null, String(((Number(meta.page || 1) - 1) * Number(filters.limit || 10)) + index + 1)),
+              h('td', null, textValue(row.nama_cabang || row.cabang)),
+              h('td', null, textValue(row.id_pelanggan || row.id_soho_tif)),
+              h('td', null, textValue(row.nama_company)),
+              h('td', null, textValue(row.pic)),
+              h('td', null, textValue(row.nama_paket || row.paket)),
+              h('td', null, textValue(row.username_tif)),
+              h('td', null, textValue(row.sn_ont_tif)),
+              h('td', null, formatDate(row.tgl_aktif)),
+              h('td', null, statusBadge(row)),
+              h('td', null, h('div', { className: 'action-buttons' }, [
+                actionButton('Detail', 'action-btn action-view', iconDetail(), () => openDetail(row), 'detail', !row.can_detail),
+                actionButton('Cetak Kontrak', 'action-btn action-warning', iconContract(), () => openContract(row), 'contract', !row.can_preview_contract)
+              ]))
+            ])))
+      ])
+    ]),
+    h('div', { className: 'table-footer', key: 'footer' }, [
+      h('div', { className: 'table-info', key: 'info' }, `Halaman ${meta.page} dari ${meta.totalPage} - Total Data: ${meta.totalData}`),
+      h('div', { className: 'pagination', key: 'pages' }, [
+        h('button', { type: 'button', disabled: Number(meta.page) <= 1, onClick: () => updateFilter('page', 1), key: 'first' }, 'First'),
+        h('button', { type: 'button', disabled: Number(meta.page) <= 1, onClick: () => updateFilter('page', Math.max(1, Number(meta.page) - 1)), key: 'prev' }, 'Prev'),
+        ...buildPaginationItems(meta.page, meta.totalPage).map((item) => item === 'ellipsis-left' || item === 'ellipsis-right'
+          ? h('span', { key: item, className: 'pagination-ellipsis' }, '...')
+          : h('button', {
+            type: 'button',
+            key: item,
+            className: Number(item) === Number(meta.page) ? 'active' : '',
+            onClick: () => updateFilter('page', item)
+          }, String(item))),
+        h('button', { type: 'button', disabled: Number(meta.page) >= Number(meta.totalPage), onClick: () => updateFilter('page', Math.min(Number(meta.totalPage), Number(meta.page) + 1)), key: 'next' }, 'Next'),
+        h('button', { type: 'button', disabled: Number(meta.page) >= Number(meta.totalPage), onClick: () => updateFilter('page', Number(meta.totalPage)), key: 'last' }, 'Last')
+      ])
+    ]),
+    detailModal.open ? h(DetailModal, {
+      key: 'detail-modal',
+      data: detailModal.data,
+      loading: detailModal.loading,
+      onClose: () => setDetailModal({ open: false, loading: false, data: null }),
+      onPreviewContract: openContract
+    }) : null,
+    contractModal.open ? h(ContractPreviewModal, {
+      key: 'contract-modal',
+      url: contractModal.url,
+      loading: contractModal.loading,
+      onClose: () => setContractModal({ open: false, loading: false, url: '' }),
+      onLoaded: () => setContractModal((current) => ({ ...current, loading: false }))
+    }) : null
+  ]);
+}

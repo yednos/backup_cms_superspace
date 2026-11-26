@@ -1,0 +1,156 @@
+export const MENU_STORAGE_KEY = 'web_baru_active_menu';
+
+export const MENU_SECTIONS = [
+  {
+    title: null,
+    items: [
+      { page: 'dashboard', title: 'Dashboard', sub: 'Ringkasan utama sesuai hak akses', icon: 'dashboard' }
+    ]
+  },
+  {
+    title: 'Sales order',
+    items: [
+      { page: 'sales-order', title: 'Sales Order', sub: 'Registrasi pelanggan siap diproses', icon: 'sales' },
+      { page: 'sales-order-reject', title: 'Sales Order Reject', sub: 'Arsip input SO yang ditolak', icon: 'reject' }
+    ]
+  },
+  {
+    title: 'Work Order',
+    items: [
+      { page: 'tiket-baru', title: 'WO Baru', sub: 'Work order baru yang belum diproses', icon: 'work' },
+      { page: 'tiket-proses', title: 'WO Proses', sub: 'Work order yang sedang ditangani', icon: 'work' },
+      { page: 'tiket-selesai', title: 'WO Selesai', sub: 'Arsip work order selesai', icon: 'work' }
+    ]
+  },
+  {
+    title: 'Transaksi & Penagihan',
+    items: [
+      { page: 'retail', title: 'Tagihan Pel. Retail', sub: 'Tagihan dan Pembayaran Pelanggan Retail', icon: 'finance' },
+      { page: 'corporate', title: 'Tagihan Pel. Corporate', sub: 'Tagihan dan Pembayaran Pelanggan Corporate', icon: 'finance' },
+      { page: 'transaksi-keuangan', title: 'Transaksi Keuangan', sub: 'Input Pemasukan dan Pengeluaran', icon: 'finance' }
+    ]
+  },
+  {
+    title: 'Monitoring Pelanggan',
+    items: [
+      { page: 'status-pelanggan', title: 'Status Koneksi Pelanggan', sub: 'Koneksi Realtime', icon: 'monitor' },
+      { page: 'pppoe-aktif', title: 'PPPoE Aktif Mikrotik', sub: 'Sesi Mikrotik Aktif', icon: 'monitor' },
+      { page: 'status-ont', title: 'Cek Status ONT', sub: 'Power transmit ONT pelanggan', icon: 'monitor' }
+    ]
+  },
+  {
+    title: 'Laporan',
+    items: [
+      {
+        key: 'laporan-keuangan',
+      title: 'Laporan Keuangan',
+        icon: 'report',
+        children: [
+          { page: 'laporan-keuangan', title: 'Laporan Posisi Keuangan', sub: 'Laporan Posisi Keuangan', icon: 'report' },
+          { page: 'laporan-laba-rugi', title: 'Laporan Laba Rugi', sub: 'Ringkasan Pendapatan dan Beban', icon: 'report' },
+          { page: 'laporan-perubahan-ekuitas', title: 'Laporan Perubahan Ekuitas', sub: 'Mutasi Modal dan Laba', icon: 'report' },
+          { page: 'laporan-arus-kas', title: 'Laporan Arus Kas', sub: 'Arus Masuk dan Keluar Kas', icon: 'report' },
+          { page: 'daftar-akun', title: 'Daftar Akun', sub: 'COA Keuangan', icon: 'report' }
+        ]
+      }
+    ]
+  },
+  {
+    items: [
+      {
+        key: 'data-pelanggan',
+        title: 'Data Pelanggan',
+        icon: 'service',
+        children: [
+          { page: 'pelanggan-aktif', title: 'Retail Aktif', sub: 'Total Database Aktif', icon: 'service' },
+          { page: 'potensi-dismantle', title: 'Retail Potensi Dismantle', sub: 'Tunggakan > 3 Bulan', icon: 'service' },
+          { page: 'pelanggan-corporate', title: 'Dedicated/SOHO', sub: 'Total Database Dedicated/SOHO', icon: 'service' }
+        ]
+      }
+    ]
+  },
+  {
+    items: [
+      {
+        key: 'kpi',
+        title: 'KPI',
+        icon: 'report',
+        children: [
+          { page: 'marketing-performance', title: 'Performa Marketing Individu', sub: 'Ringkasan performa per marketing', icon: 'report' },
+          { page: 'marketing-group-performance', title: 'Performa Group Marketing', sub: 'Ringkasan performa per group', icon: 'report' },
+          { page: 'teknisi-productivity', title: 'Produktivitas Teknisi', sub: 'Output WO per teknisi', icon: 'report' }
+        ]
+      }
+    ]
+  },
+  {
+    items: [
+      {
+        key: 'laporan-analitik',
+        title: 'Laporan Analitik',
+        icon: 'report',
+        children: [
+          { page: 'sales-funnel', title: 'Funnel Sales Order', sub: 'Tahapan SO sampai aktivasi', icon: 'report' },
+          { page: 'piutang-pelanggan', title: 'Piutang Pelanggan', sub: 'Umur tunggakan pelanggan', icon: 'report' },
+          { page: 'churn-dismantle', title: 'Churn / Dismantle', sub: 'Pelanggan berhenti per bulan dan marketing', icon: 'report' },
+          { page: 'customer-growth', title: 'Pertumbuhan Pelanggan', sub: 'Aktif baru vs berhenti per bulan', icon: 'report' },
+          { page: 'package-composition', title: 'Komposisi Paket', sub: 'Pelanggan aktif per paket, cabang, marketing', icon: 'report' },
+          { page: 'odp-occupancy', title: 'ODP Occupancy', sub: 'Pemakaian port ODP', icon: 'network' }
+        ]
+      }
+    ]
+  },
+  {
+    title: 'Perpesanan',
+    items: [
+      { page: 'custom-pesan', title: 'Custom Pesan', sub: 'Kirim Pesan Manual', icon: 'system' }
+    ]
+  },
+  {
+    title: 'Master Data & Pengaturan',
+    items: [
+      {
+        key: 'profil-paket',
+        title: 'Profil Paket',
+        icon: 'service',
+        children: [
+          { page: 'paket', title: 'Paket Internet', sub: 'Daftar Harga & Kecepatan', icon: 'service' },
+          { page: 'add-on', title: 'Add On', sub: 'Layanan Tambahan', icon: 'service' },
+          { page: 'profil-mikrotik', title: 'Profil PPP Mikrotik', sub: 'Sinkronisasi PPP Profile', icon: 'network' }
+        ]
+      },
+      {
+        key: 'infrastruktur',
+        title: 'Infrastruktur',
+        icon: 'network',
+        children: [
+          { page: 'mikrotik', title: 'Mikrotik', sub: 'Master Data Router', icon: 'network' },
+          { page: 'olt', title: 'OLT', sub: 'Master Data OLT', icon: 'network' },
+          { page: 'card-olt', title: 'Card OLT', sub: 'Master Data Card OLT', icon: 'network' },
+          { page: 'port-olt', title: 'Port OLT', sub: 'Master Data Port OLT', icon: 'network' },
+          { page: 'odc', title: 'ODC', sub: 'Master Data ODC', icon: 'network' },
+          { page: 'splitterodc', title: 'Splitter ODC', sub: 'Master Data ODC', icon: 'network' },
+          { page: 'odp', title: 'ODP', sub: 'Master Data ODP', icon: 'network' }
+        ]
+      }
+    ]
+  },
+  {
+    items: [
+      {
+        key: 'pengaturan',
+        title: 'Pengaturan',
+        icon: 'system',
+        children: [
+          { page: 'users', title: 'Data Pengguna', sub: 'Manajemen Akses Staff', icon: 'system' },
+          { page: 'marketing-group', title: 'Group Marketing', sub: 'Atur paket per group marketing', icon: 'system' },
+          { page: 'kpi-target', title: 'Target KPI', sub: 'Atur scheme target KPI', icon: 'system' },
+          { page: 'user-level', title: 'Level User', sub: 'Kelola master level pengguna', icon: 'system' },
+          { page: 'akses-menu', title: 'Petakan Hak Akses', sub: 'Atur menu dan fitur per level', icon: 'system' },
+          { page: 'scope-map', title: 'Petakan Scope Data', sub: 'Atur pembatasan data per level', icon: 'system' },
+          { page: 'payment-gate', title: 'Payment Gateway', sub: 'Konfigurasi Midtrans/Xendit', icon: 'system' }
+        ]
+      }
+    ]
+  }
+];

@@ -1,0 +1,728 @@
+﻿const ReactLib = window.React;
+const h = ReactLib.createElement;
+
+function getLegacyUploadBaseUrl() {
+  return 'https://cdn.superspace.id/cms.superspace.id/';
+}
+
+function getCdnUploadBaseUrl() {
+  return 'https://cdn.superspace.id/cms.superspace.id/uploads/';
+}
+
+function resolveStoredFileUrl(path) {
+  const raw = String(path || '').trim();
+  if (!raw) return '';
+  if (/^https?:\/\//i.test(raw)) return raw;
+  const normalized = raw.replace(/^\/+/, '');
+  if (/^uploads\//i.test(normalized)) {
+    return getLegacyUploadBaseUrl().replace(/\/+$/, '') + '/' + normalized;
+  }
+  if (/^(registrasi|eviden)\//i.test(normalized)) {
+    return getCdnUploadBaseUrl().replace(/\/+$/, '') + '/' + normalized;
+  }
+  return `../${normalized}`;
+}
+
+function actionIcon() {
+  return h('span', {
+    className: 'sales-icon-glyph',
+    dangerouslySetInnerHTML: {
+      __html: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>'
+    }
+  });
+}
+
+function actionButton(title, onClick, key) {
+  return h('span', { className: 'ui-tooltip', 'data-tooltip': title || '', key }, [
+    h('button', {
+      className: 'sales-icon-btn sales-icon-btn-view',
+      type: 'button',
+      onClick,
+      key: 'button'
+    }, actionIcon())
+  ]);
+}
+
+function renderBadgeHtml(html, fallbackClass = 'default') {
+  const raw = String(html || '').trim();
+  const lower = raw.toLowerCase();
+  let className = 'sales-badge';
+  if (lower.includes('reject') || lower.includes('ditolak')) {
+    className += ' sales-badge-reject';
+  } else if (lower.includes('menunggu') || lower.includes('sales order')) {
+    className += ' sales-badge-warning';
+  } else if (fallbackClass === 'warning') {
+    className += ' sales-badge-warning';
+  } else {
+    className += ' sales-badge-process';
+  }
+  return h('span', {
+    className,
+    dangerouslySetInnerHTML: { __html: raw || '-' }
+  });
+}
+
+function buildPaginationItems(currentPage, totalPage) {
+  const safeTotal = Math.max(1, Number(totalPage || 1));
+  const safeCurrent = Math.min(safeTotal, Math.max(1, Number(currentPage || 1)));
+  const pages = [];
+  if (safeTotal <= 7) {
+    for (let page = 1; page <= safeTotal; page += 1) pages.push(page);
+    return pages;
+  }
+  const start = Math.max(2, safeCurrent - 1);
+  const end = Math.min(safeTotal - 1, safeCurrent + 1);
+  pages.push(1);
+  if (start > 2) pages.push('ellipsis-left');
+  for (let page = start; page <= end; page += 1) pages.push(page);
+  if (end < safeTotal - 1) pages.push('ellipsis-right');
+  pages.push(safeTotal);
+  return pages;
+}
+
+function LegacyPhotoCard({ label, path, onPreview, imageIndex = 0, masked = false }) {
+  const [loaded, setLoaded] = ReactLib.useState(false);
+  const [failed, setFailed] = ReactLib.useState(false);
+  const [retryNonce, setRetryNonce] = ReactLib.useState(0);
+  const safeUrl = resolveStoredFileUrl(path);
+  const imageSrc = retryNonce > 0
+    ? `${safeUrl}${safeUrl.includes('?') ? '&' : '?'}retry=${retryNonce}`
+    : safeUrl;
+  if (!safeUrl) {
+    return h('div', { className: 'sales-photo-wrap' }, [
+      h('div', { className: 'sales-detail-label', key: 'label' }, label),
+      h('div', { className: 'sales-photo-empty', key: 'empty' }, 'Belum ada upload')
+    ]);
+  }
+  return h('div', { className: 'sales-photo-wrap' }, [
+    h('div', { className: 'sales-detail-label', key: 'label' }, label),
+    h('div', { className: 'sales-photo-card', key: 'card' }, [
+      h('button', {
+        type: 'button',
+        className: 'sales-photo-trigger',
+        onClick: () => onPreview && onPreview(imageIndex),
+        key: 'link'
+      }, [
+        !loaded && !failed ? h('div', { className: 'sales-photo-skeleton', key: 'skeleton' }) : null,
+        h('img', {
+          src: imageSrc,
+          alt: label,
+          className: 'sales-photo-img',
+          key: 'img',
+          style: {
+            opacity: loaded ? 1 : 0,
+            transition: 'opacity .2s ease',
+            filter: masked ? 'blur(16px)' : 'none'
+          },
+          onContextMenu: masked ? (event) => event.preventDefault() : undefined,
+          onDragStart: masked ? (event) => event.preventDefault() : undefined,
+          onLoad: () => setLoaded(true),
+          onError: () => {
+            setFailed(true);
+            setLoaded(false);
+          }
+        }),
+        failed ? h('div', {
+          key: 'failed',
+          style: {
+            position: 'absolute',
+            inset: '0',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '8px',
+            alignItems: 'center',
+            justifyContent: 'center',
+            background: 'rgba(248,250,252,.92)',
+            color: '#64748b',
+            fontSize: '12px',
+            fontWeight: '600'
+          }
+        }, [
+          h('div', { key: 'text' }, 'Gagal memuat'),
+          h('button', {
+            type: 'button',
+            className: 'link-button',
+            key: 'retry',
+            title: 'Muat Ulang',
+            'aria-label': 'Muat Ulang',
+            onClick: (event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              setFailed(false);
+              setLoaded(false);
+              setRetryNonce(Date.now());
+            },
+            style: { display: 'inline-flex', alignItems: 'center', padding: '4px 10px' }
+          }, h('span', { key: 'icon', 'aria-hidden': 'true' }, '\u21BB'))
+        ]) : null
+      ]),
+      h('div', { className: 'sales-inline-actions', key: 'actions' }, [
+        h('button', {
+          type: 'button',
+          className: 'link-button',
+          onClick: () => onPreview && onPreview(imageIndex),
+          key: 'open'
+        }, 'Zoom Gambar')
+      ])
+    ])
+  ]);
+}
+
+function buildRejectRegistrationImages(detail = {}, options = {}) {
+  const maskKtp = !!options.maskKtp;
+  return [
+    { label: 'Foto KTP', url: resolveStoredFileUrl(detail.foto_ktp || ''), masked: maskKtp },
+    { label: 'Foto Bangunan', url: resolveStoredFileUrl(detail.foto_bangunan || '') }
+  ].filter((item) => item.url);
+}
+
+function ImagePreviewModal({ image, onClose }) {
+  if (!image || !image.url) return null;
+  return h('div', { className: 'image-preview-backdrop', onClick: onClose }, [
+    h('div', {
+      className: 'image-preview-card',
+      onClick: (event) => event.stopPropagation(),
+      key: 'card'
+    }, [
+      h('div', { className: 'image-preview-head', key: 'head' }, [
+        h('div', { className: 'image-preview-title', key: 'title' }, image.label || 'Preview Gambar'),
+        h('button', { className: 'modal-close', type: 'button', onClick: onClose, key: 'close' }, 'X')
+      ]),
+      h('div', { className: 'image-preview-body', key: 'body' }, [
+        h('img', { src: image.url, alt: image.label || 'Preview Gambar', className: 'image-preview-img', key: 'img' })
+      ])
+    ])
+  ]);
+}
+
+function GalleryPreviewModal({ images, initialIndex = 0, onClose }) {
+  const gallery = Array.isArray(images) ? images.filter((item) => item && item.url) : [];
+  const [activeIndex, setActiveIndex] = ReactLib.useState(() => {
+    if (!gallery.length) return 0;
+    const normalized = Number(initialIndex || 0);
+    if (normalized < 0) return 0;
+    if (normalized >= gallery.length) return gallery.length - 1;
+    return normalized;
+  });
+  const [scale, setScale] = ReactLib.useState(1);
+  const activeImage = gallery[activeIndex] || null;
+
+  ReactLib.useEffect(() => {
+    setScale(1);
+  }, [activeIndex]);
+
+  ReactLib.useEffect(() => {
+    if (!activeImage) return undefined;
+    const handleKeyDown = (event) => {
+      if (event.key === 'Escape') {
+        onClose();
+        return;
+      }
+      if (gallery.length > 1 && event.key === 'ArrowRight') {
+        setActiveIndex((current) => (current + 1) % gallery.length);
+      }
+      if (gallery.length > 1 && event.key === 'ArrowLeft') {
+        setActiveIndex((current) => (current - 1 + gallery.length) % gallery.length);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [activeImage, gallery.length, onClose]);
+
+  if (!activeImage) return null;
+
+  const updateScale = (nextScale) => {
+    const normalized = Math.max(1, Math.min(4, Number(nextScale) || 1));
+    setScale(Number(normalized.toFixed(2)));
+  };
+
+  const handleWheel = (event) => {
+    event.preventDefault();
+    const delta = event.deltaY < 0 ? 0.2 : -0.2;
+    updateScale(scale + delta);
+  };
+
+  return h('div', { className: 'image-preview-backdrop', onClick: onClose }, [
+    h('div', {
+      className: 'image-preview-card',
+      onClick: (event) => event.stopPropagation(),
+      key: 'card'
+    }, [
+      h('div', { className: 'image-preview-head', key: 'head' }, [
+        h('div', { className: 'image-preview-head-left', key: 'left' }, [
+          h('div', { className: 'image-preview-title', key: 'title' }, activeImage.label || 'Preview Gambar'),
+          gallery.length > 1 ? h('div', { className: 'image-preview-counter', key: 'counter' }, `${activeIndex + 1} / ${gallery.length}`) : null
+        ]),
+        h('div', { className: 'image-preview-toolbar', key: 'toolbar' }, [
+          h('button', {
+            className: 'image-preview-toolbtn',
+            type: 'button',
+            onClick: () => updateScale(scale - 0.2),
+            disabled: scale <= 1,
+            key: 'zoom-out'
+          }, '-'),
+          h('div', { className: 'image-preview-zoomlabel', key: 'zoom-label' }, `${Math.round(scale * 100)}%`),
+          h('button', {
+            className: 'image-preview-toolbtn',
+            type: 'button',
+            onClick: () => updateScale(scale + 0.2),
+            disabled: scale >= 4,
+            key: 'zoom-in'
+          }, '+'),
+          h('button', { className: 'modal-close', type: 'button', onClick: onClose, key: 'close' }, 'X')
+        ])
+      ]),
+      h('div', { className: 'image-preview-body', key: 'body' }, [
+        gallery.length > 1 ? h('button', {
+          type: 'button',
+          className: 'image-preview-nav image-preview-nav-prev',
+          onClick: () => setActiveIndex((current) => (current - 1 + gallery.length) % gallery.length),
+          key: 'prev'
+        }, '\u2039') : null,
+        h('div', { className: 'image-preview-stage', onWheel: handleWheel, key: 'stage' }, [
+          h('img', {
+            src: activeImage.url,
+            alt: activeImage.label || 'Preview Gambar',
+            className: 'image-preview-img',
+            style: {
+              transform: `scale(${scale})`,
+              filter: activeImage.masked ? 'blur(20px)' : 'none'
+            },
+            onContextMenu: activeImage.masked ? (event) => event.preventDefault() : undefined,
+            onDragStart: activeImage.masked ? (event) => event.preventDefault() : undefined,
+            key: 'img'
+          })
+        ]),
+        gallery.length > 1 ? h('button', {
+          type: 'button',
+          className: 'image-preview-nav image-preview-nav-next',
+          onClick: () => setActiveIndex((current) => (current + 1) % gallery.length),
+          key: 'next'
+        }, '\u203A') : null
+      ])
+    ])
+  ]);
+}
+
+function Modal({ title, subtitle, content, onClose }) {
+  return h('div', { className: 'modal-backdrop', onClick: onClose }, [
+    h('div', {
+      className: 'modal-card modal-card-wide',
+      onClick: (event) => event.stopPropagation(),
+      key: 'card'
+    }, [
+      h('div', { className: 'modal-head', key: 'head' }, [
+        h('div', { key: 'copy' }, [
+          h('div', { className: 'modal-title', key: 'title' }, title),
+          subtitle ? h('div', { className: 'modal-sub', key: 'sub' }, subtitle) : null
+        ]),
+        h('button', { className: 'modal-close', type: 'button', onClick: onClose, key: 'close' }, '\u00D7')
+      ]),
+      h('div', { className: 'modal-body', key: 'body' }, content)
+    ])
+  ]);
+}
+
+export function SalesOrderRejectPage({ refreshTick = 0 }) {
+  const sessionCaps = Array.isArray(window.APP_SESSION?.capabilities) ? window.APP_SESSION.capabilities : [];
+  const userCaps = Array.isArray(window.APP_SESSION?.user?.capabilities) ? window.APP_SESSION.user.capabilities : [];
+  const roleNormalized = String(window.APP_SESSION?.user?.level || '').toLowerCase().replace(/\s+/g, '_').replace(/-/g, '_');
+  const userCapabilities = ReactLib.useMemo(
+    () => Array.from(new Set([...sessionCaps, ...userCaps].map((item) => String(item || '').trim()).filter(Boolean))),
+    []
+  );
+  const canDetail = userCapabilities.includes('action.sales-order-reject.detail') || userCapabilities.includes('page.sales-order-reject');
+
+  const [filters, setFilters] = ReactLib.useState({ page: 1, limit: 10, search: '', cabang: '', marketing: '' });
+  const [state, setState] = ReactLib.useState({
+    status: 'loading',
+    rows: [],
+    totalPage: 1,
+    totalData: 0,
+    page: 1,
+    limit: 10,
+    cabangList: [],
+    marketingList: [],
+    message: ''
+  });
+  const [detailModal, setDetailModal] = ReactLib.useState({ open: false, loading: false, technicalLoading: false, data: null, message: '' });
+  const [imagePreview, setImagePreview] = ReactLib.useState({ open: false, images: [], index: 0 });
+  const searchDebounceRef = ReactLib.useRef(null);
+  const mountedRef = ReactLib.useRef(false);
+  const previousFiltersRef = ReactLib.useRef(filters);
+  const detailRequestRef = ReactLib.useRef(0);
+
+  const fetchList = ReactLib.useCallback(async (nextFilters, options = {}) => {
+    const silent = !!options.silent;
+    const keepCurrentView = silent;
+    setState((current) => ({
+      ...current,
+      status: keepCurrentView ? current.status : 'loading',
+      message: keepCurrentView ? current.message : ''
+    }));
+
+    const query = new URLSearchParams();
+    query.set('page', String(nextFilters.page || 1));
+    query.set('limit', String(nextFilters.limit || 10));
+    if (nextFilters.search) query.set('search', nextFilters.search);
+    if (nextFilters.cabang) query.set('cabang', nextFilters.cabang);
+    if (nextFilters.marketing) query.set('marketing', nextFilters.marketing);
+
+    const response = await fetch(`./api/sales-order-reject/list?${query.toString()}`, {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json' }
+    }).catch(() => null);
+
+    if (!response) {
+      setState((current) => ({
+        ...current,
+        status: 'error',
+        message: 'Kesalahan koneksi saat memuat sales order reject.'
+      }));
+      return;
+    }
+
+    const json = await response.json().catch(() => null);
+    if (!response.ok || !json || json.success === false) {
+      setState((current) => ({
+        ...current,
+        status: response.status === 401 ? 'unauthorized' : 'error',
+        message: json?.message || 'Gagal memuat sales order reject.'
+      }));
+      return;
+    }
+
+    setState({
+      status: 'ready',
+      rows: Array.isArray(json.data) ? json.data : [],
+      totalPage: Number(json.totalPage || 1),
+      totalData: Number(json.totalData || 0),
+      page: Number(json.page || nextFilters.page || 1),
+      limit: Number(json.limit || nextFilters.limit || 10),
+      cabangList: Array.isArray(json.cabangList) ? json.cabangList : [],
+      marketingList: Array.isArray(json.marketingList) ? json.marketingList : [],
+      message: ''
+    });
+  }, []);
+
+  const fetchDetail = ReactLib.useCallback(async (row) => {
+    if (!canDetail) {
+      if (typeof window.webBaruToast === 'function') {
+        window.webBaruToast('Anda tidak memiliki akses detail sales order reject', 'error');
+      }
+      return;
+    }
+    const idPsb = Number(row?.id_psb || 0);
+    if (!idPsb) {
+      if (typeof window.webBaruToast === 'function') {
+        window.webBaruToast('ID pelanggan tidak valid', 'error');
+      }
+      return;
+    }
+    const requestKey = Date.now();
+    detailRequestRef.current = requestKey;
+    const seeded = {
+      __seed: true,
+      id_psb: row?.id_psb || '',
+      id_pelanggan: row?.id_pelanggan || '',
+      nama_pelanggan: row?.nama || row?.nama_pelanggan || '',
+      nama_cabang: row?.area || row?.nama_cabang || '',
+      nama_marketing: row?.marketing || row?.nama_marketing || '',
+      tanggal_daftar: row?.tgl_daftar || '',
+      no_telp: row?.no_telp || '',
+      alasan_batal: row?.alasan_batal || ''
+    };
+    setDetailModal({ open: true, loading: false, technicalLoading: true, data: seeded, message: '' });
+    await new Promise((resolve) => window.requestAnimationFrame(() => resolve()));
+    if (detailRequestRef.current !== requestKey) return;
+    const response = await fetch(`./api/sales-order-reject/detail?id=${encodeURIComponent(String(idPsb || ''))}`, {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json' }
+    }).catch(() => null);
+
+    if (detailRequestRef.current !== requestKey) return;
+    if (!response) {
+      setDetailModal((current) => current.open ? { ...current, technicalLoading: false, message: 'Kesalahan koneksi saat mengambil detail sales order reject.' } : current);
+      return;
+    }
+    const json = await response.json().catch(() => null);
+    if (detailRequestRef.current !== requestKey) return;
+    if (!response.ok || !json || json.success === false) {
+      setDetailModal((current) => current.open ? { ...current, technicalLoading: false, message: json?.message || 'Gagal mengambil detail sales order reject.' } : current);
+      return;
+    }
+    setDetailModal((current) => current.open
+      ? {
+          open: true,
+          loading: false,
+          technicalLoading: false,
+          data: { ...(current.data || {}), ...(json.data || {}) },
+          message: ''
+        }
+      : current);
+  }, [canDetail]);
+
+  const closeDetailModal = ReactLib.useCallback(() => {
+    detailRequestRef.current = 0;
+    setDetailModal({ open: false, loading: false, technicalLoading: false, data: null, message: '' });
+  }, []);
+
+  ReactLib.useEffect(() => {
+    const previous = previousFiltersRef.current;
+    const searchChanged = previous.search !== filters.search;
+    previousFiltersRef.current = filters;
+
+    if (!mountedRef.current) {
+      mountedRef.current = true;
+      fetchList(filters);
+      return undefined;
+    }
+
+    clearTimeout(searchDebounceRef.current);
+    if (searchChanged) {
+      searchDebounceRef.current = setTimeout(() => {
+        fetchList(filters);
+      }, 120);
+    } else {
+      fetchList(filters);
+    }
+    return () => clearTimeout(searchDebounceRef.current);
+  }, [filters, fetchList]);
+
+  ReactLib.useEffect(() => () => {
+    clearTimeout(searchDebounceRef.current);
+  }, [canDetail]);
+
+  ReactLib.useEffect(() => {
+    if (!refreshTick) return;
+    if (detailModal.open) return;
+    fetchList(filters, { silent: true });
+  }, [refreshTick]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const rows = ReactLib.useMemo(() => {
+    return (state.rows || []).map((row, index) => {
+      const nomor = ((state.page - 1) * state.limit) + index + 1;
+      return h('tr', { key: `${row.id_psb || index}` }, [
+        h('td', { key: 'no' }, String(nomor)),
+        h('td', { key: 'area' }, row.area || row.nama_cabang || '-'),
+        h('td', { key: 'id' }, row.id_pelanggan || '-'),
+        h('td', { key: 'nama' }, row.nama || row.nama_pelanggan || '-'),
+        h('td', { key: 'tgl' }, row.tgl_daftar || '-'),
+        h('td', { key: 'marketing' }, row.marketing || '-'),
+        h('td', { key: 'status' }, renderBadgeHtml(row.status || '-', 'default')),
+        h('td', { key: 'ikr' }, renderBadgeHtml(row.ikr || '-', 'warning')),
+        h('td', { key: 'action' }, h('div', { className: 'sales-actions' }, canDetail ? [
+          actionButton('Detail', () => fetchDetail(row), 'detail')
+        ] : []))
+      ]);
+    });
+  }, [canDetail, fetchDetail, state.limit, state.page, state.rows]);
+
+  const detailContent = (() => {
+    if (detailModal.loading && !detailModal.data) {
+      return h('div', { className: 'loading-state' }, [
+        h('div', { className: 'loading-spinner', key: 'spinner' }),
+        h('div', { className: 'loading-copy', key: 'copy' }, [
+          h('strong', { key: 'title' }, 'Loading'),
+          h('span', { key: 'sub' }, 'Memuat detail sales order reject.')
+        ])
+      ]);
+    }
+    if (detailModal.message && !detailModal.data) {
+      return h('div', { className: 'error-state' }, [
+        h('h3', { key: 'title' }, 'Gagal memuat detail'),
+        h('p', { key: 'message' }, detailModal.message)
+      ]);
+    }
+    const d = detailModal.data || {};
+    const maskKtp = roleNormalized !== 'superuser';
+    const registrationImages = buildRejectRegistrationImages(d, { maskKtp });
+    return h('div', { className: 'detail-text-lg' }, [
+      detailModal.technicalLoading ? h('div', { className: 'sales-helper-text', style: { marginBottom: '10px' }, key: 'tech-loading' }, 'Memuat data lainnya...') : null,
+      h('div', { className: 'sales-legacy-header', key: 'hero' }, [
+        h('div', { className: 'sales-legacy-avatar', key: 'avatar' }, String(d.nama_pelanggan || '-').slice(0, 2).toUpperCase()),
+        h('div', { key: 'copy' }, [
+          h('div', { className: 'sales-legacy-name', key: 'name' }, d.nama_pelanggan || '-'),
+          h('div', { className: 'sales-legacy-id', key: 'id' }, `ID Pelanggan: ${d.id_pelanggan || '-'}`)
+        ])
+      ]),
+      h('div', { className: 'sales-detail-grid', key: 'grid-top' }, [
+        h('div', { className: 'sales-column-stack', key: 'left' }, [
+          h('div', { className: 'sales-section-mini-title sales-section-primary', key: 'title' }, 'Informasi Pelanggan'),
+          h('div', { className: 'sales-detail-grid', key: 'grid' }, [
+            h('div', { className: 'sales-detail-item', key: 'cabang' }, [h('div', { className: 'sales-detail-value', key: 'value' }, d.nama_cabang || '-'), h('div', { className: 'sales-detail-label', key: 'label' }, 'Cabang')]),
+            h('div', { className: 'sales-detail-item', key: 'marketing' }, [h('div', { className: 'sales-detail-value', key: 'value' }, d.nama_marketing || '-'), h('div', { className: 'sales-detail-label', key: 'label' }, 'Marketing')]),
+            h('div', { className: 'sales-detail-item', key: 'paket' }, [h('div', { className: 'sales-detail-value', key: 'value' }, d.nama_paket || '-'), h('div', { className: 'sales-detail-label', key: 'label' }, 'Paket')]),
+            h('div', { className: 'sales-detail-item', key: 'tanggal' }, [h('div', { className: 'sales-detail-value', key: 'value' }, d.tanggal_daftar || '-'), h('div', { className: 'sales-detail-label', key: 'label' }, 'Tanggal Daftar')]),
+            h('div', { className: 'sales-detail-item', key: 'telepon' }, [h('div', { className: 'sales-detail-value', key: 'value' }, d.no_telp || '-'), h('div', { className: 'sales-detail-label', key: 'label' }, 'No Telp')]),
+            h('div', { className: 'sales-detail-item', key: 'email' }, [h('div', { className: 'sales-detail-value', key: 'value' }, d.email || '-'), h('div', { className: 'sales-detail-label', key: 'label' }, 'Email')]),
+            h('div', { className: 'sales-detail-item', style: { gridColumn: '1 / -1' }, key: 'alamat' }, [h('div', { className: 'sales-detail-value', key: 'value' }, d.alamat || '-'), h('div', { className: 'sales-detail-label', key: 'label' }, 'Alamat')])
+          ])
+        ]),
+        h('div', { className: 'sales-column-stack', key: 'right' }, [
+          h('div', { className: 'sales-section-mini-title sales-section-success', key: 'title' }, 'Data Teknis'),
+          h('div', { className: 'sales-detail-grid', key: 'grid' }, [
+            h('div', { className: 'sales-detail-item', key: 'odp' }, [h('div', { className: 'sales-detail-value', key: 'value' }, d.nomor_odp || d.nama_odp || '-'), h('div', { className: 'sales-detail-label', key: 'label' }, 'ODP')]),
+            h('div', { className: 'sales-detail-item', key: 'koordinat' }, [h('div', { className: 'sales-detail-value', key: 'value' }, d.koordinat || '-'), h('div', { className: 'sales-detail-label', key: 'label' }, 'Koordinat')]),
+            h('div', { className: 'sales-detail-item', key: 'olt' }, [h('div', { className: 'sales-detail-value', key: 'value' }, d.nama_olt || '-'), h('div', { className: 'sales-detail-label', key: 'label' }, 'Nama OLT')]),
+            h('div', { className: 'sales-detail-item', key: 'mikrotik' }, [h('div', { className: 'sales-detail-value', key: 'value' }, d.nama_mikrotik || '-'), h('div', { className: 'sales-detail-label', key: 'label' }, 'Mikrotik')]),
+            h('div', { className: 'sales-detail-item', key: 'card' }, [h('div', { className: 'sales-detail-value', key: 'value' }, d.slot_card || '-'), h('div', { className: 'sales-detail-label', key: 'label' }, 'Card OLT')]),
+            h('div', { className: 'sales-detail-item', key: 'port' }, [h('div', { className: 'sales-detail-value', key: 'value' }, d.no_port || '-'), h('div', { className: 'sales-detail-label', key: 'label' }, 'Port OLT')])
+          ])
+        ])
+      ]),
+      h('div', { className: 'sales-column-stack', key: 'reason', style: { marginTop: '14px' } }, [
+        h('div', { className: 'sales-section-mini-title sales-section-danger', key: 'title' }, 'Alasan Reject'),
+        h('div', { className: 'sales-detail-item sales-danger-copy', key: 'body' }, [
+          h('div', { className: 'sales-detail-value', key: 'value' }, d.alasan_batal || '-')
+        ])
+      ]),
+      (registrationImages.length || detailModal.technicalLoading) ? h('div', { className: 'sales-doc-block', key: 'docs' }, [
+        h('div', { className: 'sales-doc-head', key: 'head' }, [
+          h('div', { className: 'sales-section-mini-title sales-section-success', key: 'title' }, 'Dokumen Registrasi Awal'),
+          h('div', { className: 'sales-helper-text', key: 'sub' }, 'Foto KTP dan foto bangunan pelanggan dari proses input registrasi awal.')
+        ]),
+        registrationImages.length
+          ? h('div', { className: 'sales-detail-grid', key: 'grid' }, registrationImages.map((item, index) => h(LegacyPhotoCard, {
+            label: item.label,
+            path: item.url,
+            masked: !!item.masked,
+            onPreview: (nextIndex) => setImagePreview({ open: true, images: registrationImages, index: nextIndex }),
+            imageIndex: index,
+            key: `${item.label}-${index}`
+          })))
+          : h('div', { className: 'sales-photo-grid sales-photo-grid-3', key: 'skeleton-grid' }, [
+            h('div', { className: 'sales-photo-skeleton', key: 's1' }),
+            h('div', { className: 'sales-photo-skeleton', key: 's2' }),
+            h('div', { className: 'sales-photo-skeleton', key: 's3' })
+          ])
+      ]) : null,
+      h('div', { className: 'sales-modal-actions', key: 'footer' }, [
+        h('button', { className: 'link-button', type: 'button', onClick: closeDetailModal, key: 'close' }, 'Tutup')
+      ])
+    ]);
+  })();
+
+  return h(ReactLib.Fragment, null, [
+    h('div', { className: 'section-card sales-card', key: 'page' }, [
+      h('div', { className: 'sc-head', key: 'head' }, [
+        h('div', { key: 'copy' }, [
+          h('div', { className: 'sc-title', key: 'title' }, 'Sales Order Reject'),
+          h('div', { className: 'sc-sub', key: 'sub' }, 'Arsip input sales order yang ditolak sebelum masuk work order')
+        ])
+      ]),
+      h('div', { className: 'sales-card-body', key: 'body' }, [
+      h('div', { className: 'sales-toolbar', key: 'toolbar' }, [
+        h('input', {
+          className: 'sales-input sales-grow',
+          type: 'text',
+          placeholder: 'Cari nama / ID pelanggan...',
+          value: filters.search,
+          onChange: (event) => setFilters((current) => ({ ...current, search: event.target.value, page: 1 }))
+        }),
+        h('select', {
+          className: 'sales-select sales-select-small',
+          value: String(filters.limit),
+          onChange: (event) => setFilters((current) => ({ ...current, limit: Number(event.target.value || 10), page: 1 }))
+        }, [10, 25, 50, 100].map((limit) => h('option', { value: String(limit), key: limit }, String(limit)))),
+        h('select', {
+          className: 'sales-select',
+          value: filters.cabang,
+          onChange: (event) => setFilters((current) => ({ ...current, cabang: event.target.value, page: 1 }))
+        }, [h('option', { value: '', key: 'all' }, 'Semua Area'), ...state.cabangList.map((item) => h('option', { value: item.id || '', key: item.id || item.nama }, item.nama || '-'))]),
+        h('input', {
+          className: 'sales-input',
+          list: 'salesOrderRejectListMarketing',
+          placeholder: 'Cari Marketing...',
+          value: filters.marketing,
+          onChange: (event) => setFilters((current) => ({ ...current, marketing: event.target.value, page: 1 }))
+        }),
+        h('datalist', { id: 'salesOrderRejectListMarketing', key: 'marketing-list' }, state.marketingList.map((item) => h('option', { value: item.nama_user || '-', key: item.id || item.nama_user })))
+      ]),
+      h('div', { className: 'table-wrap', id: 'salesOrderRejectTableWrapper', key: 'table-wrap' }, [
+        state.status === 'loading' ? h('div', { className: 'loading-state', style: { marginBottom: '14px' }, key: 'loading' }, [
+          h('div', { className: 'loading-spinner', key: 'spinner' }),
+          h('div', { className: 'loading-copy', key: 'copy' }, [
+            h('strong', { key: 'title' }, 'Loading'),
+            h('span', { key: 'sub' }, 'Memuat data sales order reject.')
+          ])
+        ]) : null,
+        state.status === 'error'
+          ? h('div', { className: 'error-state', key: 'error' }, [
+              h('h3', { key: 'title' }, 'Gagal memuat sales order reject'),
+              h('p', { key: 'message' }, state.message),
+              h('div', { className: 'action-row', key: 'actions' }, [
+                h('button', { className: 'link-button', type: 'button', onClick: () => fetchList(filters) }, 'Muat Ulang')
+              ])
+            ])
+          : h('table', { className: 'table sales-table', key: 'table' }, [
+              h('thead', { key: 'thead' }, [
+                h('tr', { key: 'head' }, ['No', 'Area', 'ID Pelanggan', 'Nama Pelanggan', 'Tgl Daftar', 'Marketing', 'Status Langganan', 'Status IKR', 'Action'].map((label) => h('th', { key: label }, label)))
+              ]),
+              h('tbody', { id: 'salesOrderRejectBody', key: 'tbody' }, rows.length ? rows : [
+                h('tr', { key: 'empty' }, [
+                  h('td', { colSpan: 9, className: 'muted', style: { textAlign: 'center', padding: '20px' } }, 'Data tidak ditemukan')
+                ])
+              ])
+            ])
+      ]),
+      h('div', { className: 'sales-footer', key: 'footer' }, [
+        h('div', { className: 'sales-footer-text', id: 'salesOrderRejectInfo', key: 'info' }, `Halaman ${state.page} dari ${state.totalPage} • Total Data: ${state.totalData}`),
+        h('div', { className: 'sales-pagination', id: 'salesOrderRejectPagination', key: 'pagination' }, [
+          h('button', {
+            className: 'sales-page-btn',
+            type: 'button',
+            disabled: state.page <= 1,
+            onClick: () => setFilters((current) => ({ ...current, page: 1 })),
+            key: 'first'
+          }, '« First'),
+          h('button', {
+            className: 'sales-page-btn',
+            type: 'button',
+            disabled: state.page <= 1,
+            onClick: () => setFilters((current) => ({ ...current, page: Math.max(1, current.page - 1) })),
+            key: 'prev'
+      }, '‹ Prev'),
+          ...buildPaginationItems(state.page, state.totalPage).map((item, index) => {
+            if (String(item).startsWith('ellipsis')) {
+              return h('span', { className: 'sales-page-info', key: `ellipsis-${index}` }, '...');
+            }
+            const pageNumber = Number(item || 1);
+            return h('button', {
+              className: pageNumber === state.page ? 'sales-page-btn active' : 'sales-page-btn',
+              type: 'button',
+              onClick: () => setFilters((current) => ({ ...current, page: pageNumber })),
+              key: `page-${pageNumber}`
+            }, String(pageNumber));
+          }),
+          h('button', {
+            className: 'sales-page-btn',
+            type: 'button',
+            disabled: state.page >= state.totalPage,
+            onClick: () => setFilters((current) => ({ ...current, page: Math.min(state.totalPage, current.page + 1) })),
+            key: 'next'
+      }, 'Next ›'),
+          h('button', {
+            className: 'sales-page-btn',
+            type: 'button',
+            disabled: state.page >= state.totalPage,
+            onClick: () => setFilters((current) => ({ ...current, page: state.totalPage })),
+            key: 'last'
+          }, 'Last »')
+        ])
+      ]),
+      ])
+    ]),
+    detailModal.open ? h(Modal, {
+      title: 'Detail Sales Order Reject',
+      subtitle: detailModal.data?.nama_pelanggan || '',
+      content: detailContent,
+      onClose: closeDetailModal
+    }) : null,
+    imagePreview.open ? h(GalleryPreviewModal, { images: imagePreview.images, initialIndex: imagePreview.index, onClose: () => setImagePreview({ open: false, images: [], index: 0 }), key: 'image-preview' }) : null
+  ]);
+}
+
+

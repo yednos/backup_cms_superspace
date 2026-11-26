@@ -1,0 +1,684 @@
+const ReactLib = window.React;
+const h = ReactLib.createElement;
+const DASHBOARD_NOMINAL_STORAGE_KEY = 'web_baru_dashboard_nominal_visible';
+const DASHBOARD_VARIANT_STORAGE_KEY = 'web_baru_dashboard_variant';
+
+function getInitials(name) {
+  const text = String(name || '').trim();
+  if (!text) return 'NA';
+  return text.split(/\s+/).slice(0, 2).map((part) => part.charAt(0).toUpperCase()).join('') || 'NA';
+}
+
+function formatCurrency(value) {
+  return new Intl.NumberFormat('id-ID', {
+    style: 'currency',
+    currency: 'IDR',
+    maximumFractionDigits: 0
+  }).format(Number(value || 0));
+}
+
+function formatCurrencyMasked(value, visible) {
+  return visible ? formatCurrency(value) : '********';
+}
+
+function maskRupiahInText(text, visible) {
+  const raw = String(text || '-');
+  return visible ? raw : raw.replace(/Rp\s?[\d\.\,]+/gi, 'Rp ********');
+}
+
+function renderStatusBadge(text, tone) {
+  return h('span', { className: tone ? `activity-badge ${tone}` : 'activity-badge' }, text || '-');
+}
+
+function cleanMonitoringText(text) {
+  return String(text || '-').replace(/•/g, '-').replace(/\s+-\s+/g, ' - ');
+}
+
+function DashboardLoading() {
+  return h(ReactLib.Fragment, null, [
+    h('div', { className: 'progress-card', key: 'card' }, [
+      h('div', { className: 'progress-head', key: 'head' }, [
+        h('div', { key: 'copy' }, [
+          h('div', { className: 'progress-title', key: 'title' }, 'Loading'),
+          h('div', { className: 'progress-sub', key: 'sub' }, 'Memuat dashboard.')
+        ]),
+        h('div', { className: 'progress-badge', key: 'badge' }, 'Loading')
+      ]),
+      h('div', { className: 'loading-state', key: 'state' }, [
+        h('div', { className: 'loading-spinner', key: 'spinner' }),
+        h('div', { className: 'loading-copy', key: 'copy' }, [
+          h('strong', { key: 'title' }, 'Loading'),
+          h('span', { key: 'sub' }, 'Memuat data.')
+        ])
+      ])
+    ]),
+    h('div', { className: 'stats-grid', style: { marginTop: '16px' }, key: 'stats' }, [
+      h('div', { className: 'stat-card skeleton', style: { height: '148px' }, key: '1' }),
+      h('div', { className: 'stat-card skeleton', style: { height: '148px' }, key: '2' }),
+      h('div', { className: 'stat-card skeleton', style: { height: '148px' }, key: '3' }),
+      h('div', { className: 'stat-card skeleton', style: { height: '148px' }, key: '4' })
+    ])
+  ]);
+}
+
+function StateCard({ title, message, primary, secondary }) {
+  return h('div', { className: title === 'Gagal memuat dashboard' ? 'error-state' : 'empty-state' }, [
+    h('h3', { key: 'title' }, title),
+    h('p', { key: 'message' }, message),
+    h('div', { className: 'action-row', key: 'actions' }, [
+      primary ? h('a', { className: 'link-button primary', href: primary.href, key: 'primary' }, primary.label) : null,
+      secondary ? h('button', { className: 'link-button', type: 'button', onClick: secondary.onClick, key: 'secondary' }, secondary.label) : null
+    ].filter(Boolean))
+  ]);
+}
+
+function DashboardTable({ title, subtitle, headers, rows, icon, actionLabel, cardClassName }) {
+  const cardClass = ['section-card', 'dashboard-card', cardClassName].filter(Boolean).join(' ');
+  return h('div', { className: cardClass }, [
+    h('div', { className: 'sc-head', key: 'head' }, [
+      h('div', { className: 'sc-head-left', key: 'left' }, [
+        h('div', { className: 'sc-icon', key: 'icon', style: title === 'Pembayaran Hari Ini' ? { color: '#22c55e' } : { color: 'var(--danger)' } }, icon),
+        h('div', { key: 'copy' }, [
+          h('div', { className: 'sc-title', key: 'title' }, title),
+          h('div', { className: 'sc-sub', key: 'sub' }, subtitle)
+        ])
+      ]),
+      actionLabel ? h('button', { className: 'link-button', type: 'button', key: 'action' }, actionLabel) : null
+    ]),
+    h('div', { className: 'table-wrap', style: { padding: '0 22px 18px', boxSizing: 'border-box' }, key: 'wrap' }, [
+      h('div', { style: { overflowX: 'auto' }, key: 'scroller' }, [
+        h('table', { className: 'table', key: 'table' }, [
+          h('thead', { key: 'head' }, h('tr', {}, headers.map((header) => h('th', { key: header }, header)))),
+          h('tbody', { key: 'body' }, rows)
+        ])
+      ])
+    ])
+  ]);
+}
+
+export function DashboardPage({ refreshTick = 0 }) {
+  const sessionCaps = Array.isArray(window.APP_SESSION?.capabilities) ? window.APP_SESSION.capabilities : [];
+  const userCaps = Array.isArray(window.APP_SESSION?.user?.capabilities) ? window.APP_SESSION.user.capabilities : [];
+  const capabilitySet = ReactLib.useMemo(
+    () => new Set([...sessionCaps, ...userCaps].map((item) => String(item || '').trim()).filter(Boolean)),
+    []
+  );
+  const hasCapabilityConfig = capabilitySet.size > 0;
+  const canFinanceDashboard = !hasCapabilityConfig || capabilitySet.has('page.dashboard');
+  const canMonitoringDashboard = !hasCapabilityConfig || capabilitySet.has('page.dashboard-monitoring');
+
+  const [state, setState] = ReactLib.useState({ status: 'loading', payload: null, message: '' });
+  const [monitoringState, setMonitoringState] = ReactLib.useState({ status: 'idle', payload: null, message: '' });
+  const [nominalVisible, setNominalVisible] = ReactLib.useState(() => {
+    try {
+      return window.localStorage.getItem(DASHBOARD_NOMINAL_STORAGE_KEY) === '1';
+    } catch (error) {
+      return false;
+    }
+  });
+  const [variant, setVariant] = ReactLib.useState(() => {
+    try {
+      const savedVariant = window.localStorage.getItem(DASHBOARD_VARIANT_STORAGE_KEY);
+      return savedVariant === 'monitoring' ? 'monitoring' : 'finance';
+    } catch (error) {
+      return 'finance';
+    }
+  });
+
+  ReactLib.useEffect(() => {
+    try {
+      window.localStorage.setItem(DASHBOARD_NOMINAL_STORAGE_KEY, nominalVisible ? '1' : '0');
+    } catch (error) {}
+  }, [nominalVisible]);
+
+  ReactLib.useEffect(() => {
+    try {
+      window.localStorage.setItem(DASHBOARD_VARIANT_STORAGE_KEY, variant);
+    } catch (error) {}
+  }, [variant]);
+
+  const loadDashboard = ReactLib.useCallback(async (options = {}) => {
+    const silent = !!options.silent;
+    const keepCurrentView = silent;
+    setState((current) => ({
+      status: keepCurrentView && current.payload ? (current.status === 'loading' ? 'ready' : current.status) : 'loading',
+      payload: keepCurrentView ? current.payload : null,
+      message: keepCurrentView ? current.message : ''
+    }));
+
+    let response;
+    try {
+      response = await fetch('./api/dashboard', {
+        method: 'GET',
+        credentials: 'same-origin',
+        headers: { Accept: 'application/json' }
+      });
+    } catch (error) {
+      setState((current) => {
+        if (keepCurrentView && current.payload) return current;
+        return { status: 'error', payload: null, message: 'Terjadi kendala saat menghubungi server.' };
+      });
+      return;
+    }
+
+    let json;
+    try {
+      json = await response.json();
+    } catch (error) {
+      setState((current) => {
+        if (keepCurrentView && current.payload) return current;
+        return { status: 'error', payload: null, message: 'Response dashboard tidak valid.' };
+      });
+      return;
+    }
+
+    if (response.status === 401) {
+      setState((current) => {
+        if (keepCurrentView && current.payload) return current;
+        return { status: 'unauthorized', payload: null, message: 'Silakan masuk terlebih dahulu agar dashboard bisa ditampilkan.' };
+      });
+      return;
+    }
+
+    if (!response.ok || !json || json.success === false) {
+      setState((current) => {
+        if (keepCurrentView && current.payload) return current;
+        return { status: 'error', payload: null, message: json?.message || 'Dashboard tidak dapat dimuat.' };
+      });
+      return;
+    }
+
+    setState({ status: 'ready', payload: json, message: '' });
+  }, []);
+
+  ReactLib.useEffect(() => {
+    if (!canFinanceDashboard) {
+      setState({ status: 'ready', payload: null, message: '' });
+      return;
+    }
+    loadDashboard();
+  }, [canFinanceDashboard, loadDashboard]);
+
+  const loadMonitoring = ReactLib.useCallback(async (options = {}) => {
+    const silent = !!options.silent;
+    const keepCurrentView = silent;
+    setMonitoringState((current) => ({
+      status: keepCurrentView && current.payload ? (current.status === 'loading' ? 'ready' : current.status) : (current.payload ? 'ready' : 'loading'),
+      payload: current.payload,
+      message: keepCurrentView ? current.message : ''
+    }));
+
+    let response;
+    try {
+      response = await fetch('./api/dashboard-monitoring', {
+        method: 'GET',
+        credentials: 'same-origin',
+        headers: { Accept: 'application/json' }
+      });
+    } catch (error) {
+      setMonitoringState((current) => {
+        if (keepCurrentView && current.payload) return current;
+        return { status: 'error', payload: null, message: 'Terjadi kendala saat menghubungi server.' };
+      });
+      return;
+    }
+
+    let json;
+    try {
+      json = await response.json();
+    } catch (error) {
+      setMonitoringState((current) => {
+        if (keepCurrentView && current.payload) return current;
+        return { status: 'error', payload: null, message: 'Response dashboard monitoring tidak valid.' };
+      });
+      return;
+    }
+
+    if (response.status === 401) {
+      setMonitoringState((current) => {
+        if (keepCurrentView && current.payload) return current;
+        return { status: 'unauthorized', payload: null, message: 'Silakan masuk terlebih dahulu agar dashboard bisa ditampilkan.' };
+      });
+      return;
+    }
+
+    if (!response.ok || !json || json.success === false) {
+      setMonitoringState((current) => {
+        if (keepCurrentView && current.payload) return current;
+        return { status: 'error', payload: null, message: json?.message || 'Dashboard monitoring tidak dapat dimuat.' };
+      });
+      return;
+    }
+
+    setMonitoringState({ status: 'ready', payload: json, message: '' });
+  }, []);
+
+  ReactLib.useEffect(() => {
+    if (!canMonitoringDashboard) return;
+    if (variant === 'monitoring' && monitoringState.status === 'idle') {
+      loadMonitoring();
+    }
+  }, [canMonitoringDashboard, variant, monitoringState.status, loadMonitoring]);
+
+  ReactLib.useEffect(() => {
+    if (!canFinanceDashboard && canMonitoringDashboard && variant !== 'monitoring') {
+      setVariant('monitoring');
+      return;
+    }
+    if (!canMonitoringDashboard && canFinanceDashboard && variant !== 'finance') {
+      setVariant('finance');
+    }
+  }, [canFinanceDashboard, canMonitoringDashboard, variant]);
+
+  ReactLib.useEffect(() => {
+    if (refreshTick <= 0) return;
+    if (canFinanceDashboard) {
+      loadDashboard({ silent: true });
+    }
+    if (canMonitoringDashboard && variant === 'monitoring') {
+      loadMonitoring({ silent: true });
+    }
+  }, [canFinanceDashboard, canMonitoringDashboard, loadDashboard, loadMonitoring, refreshTick, variant]);
+
+  const activeVariant = (!canFinanceDashboard && canMonitoringDashboard)
+    ? 'monitoring'
+    : ((!canMonitoringDashboard && canFinanceDashboard) ? 'finance' : variant);
+
+  if (activeVariant === 'finance' && state.status === 'loading') {
+    return h(DashboardLoading);
+  }
+
+  if (activeVariant === 'finance' && state.status === 'unauthorized') {
+    return h(StateCard, {
+      title: 'Sesi belum tersedia',
+      message: state.message,
+      primary: { href: './login.html', label: 'Masuk' },
+      secondary: { label: 'Coba Lagi', onClick: loadDashboard }
+    });
+  }
+
+  if (activeVariant === 'finance' && state.status === 'error') {
+    return h(StateCard, {
+      title: 'Gagal memuat dashboard',
+      message: state.message,
+      secondary: { label: 'Muat Ulang Dashboard', onClick: loadDashboard }
+    });
+  }
+
+  const payload = state.payload || {};
+  const summary = payload.summary || {};
+  const payments = Array.isArray(payload.paymentsToday) ? payload.paymentsToday : [];
+  const expenses = Array.isArray(payload.expensesToday) ? payload.expensesToday : [];
+  const activities = Array.isArray(payload.activities) ? payload.activities : [];
+  const persentase = Math.max(0, Math.min(100, Number(summary.persentase_terbayar || 0)));
+  const circumference = 326.73;
+  const dashOffset = circumference - (circumference * persentase / 100);
+
+  const paymentRows = payments.length
+    ? payments.map((item, index) => h('tr', { key: `payment-${index}` }, [
+        h('td', { key: 'name' }, h('div', { className: 'cell-user' }, [
+          h('div', { className: 'user-av', key: 'avatar' }, getInitials(item.nama_pelanggan || '-')),
+          h('div', { key: 'copy' }, [
+            h('div', { className: 'user-name', key: 'name' }, item.nama_pelanggan || '-'),
+            h('div', { className: 'user-id', key: 'id' }, item.id_pelanggan || item.ref_no || '-')
+          ])
+        ])),
+        h('td', { key: 'method' }, item.metode_bayar || '-'),
+        h('td', { key: 'amount' }, h('span', { className: 'amount', style: { color: '#22c55e' } }, formatCurrencyMasked(item.jumlah_bayar || 0, nominalVisible))),
+        h('td', { key: 'time' }, item.jam || '-')
+      ]))
+    : [h('tr', { key: 'empty' }, [h('td', { colSpan: 4, className: 'muted', key: 'text' }, 'Belum ada pembayaran hari ini.')])];
+
+  const expenseRows = expenses.length
+    ? expenses.map((item, index) => h('tr', { key: `expense-${index}` }, [
+        h('td', { key: 'desc' }, item.deskripsi || '-'),
+        h('td', { key: 'cat' }, item.kategori || '-'),
+        h('td', { key: 'amount', className: 'amount red' }, formatCurrencyMasked(item.total || 0, nominalVisible))
+      ]))
+    : [h('tr', { key: 'empty' }, [h('td', { colSpan: 3, className: 'muted', key: 'text' }, 'Belum ada pengeluaran hari ini.')])];
+
+  const monitoringPayload = monitoringState.payload || {};
+  const monitoringSummary = monitoringPayload.summary || {};
+  const monitoringSalesOrders = Array.isArray(monitoringPayload.salesOrders) ? monitoringPayload.salesOrders : [];
+  const monitoringWorkOrders = Array.isArray(monitoringPayload.workOrders) ? monitoringPayload.workOrders : [];
+  const monitoringTickets = Array.isArray(monitoringPayload.tickets) ? monitoringPayload.tickets : [];
+  const monitoringActivities = Array.isArray(monitoringPayload.activities) ? monitoringPayload.activities : [];
+
+  const monitoringSalesRows = monitoringSalesOrders.length
+    ? monitoringSalesOrders.map((item, index) => h('tr', { key: `so-${index}` }, [
+        h('td', { key: 'pelanggan' }, item.nama_pelanggan || '-'),
+        h('td', { key: 'cabang' }, item.nama_cabang || '-'),
+        h('td', { key: 'marketing' }, item.nama_marketing || '-'),
+        h('td', { key: 'tanggal' }, item.tanggal || '-')
+      ]))
+    : [h('tr', { key: 'empty' }, [h('td', { colSpan: 4, className: 'muted', key: 'text' }, 'Belum ada sales order yang menunggu validasi.')])];
+
+  const monitoringWorkRows = monitoringWorkOrders.length
+    ? monitoringWorkOrders.map((item, index) => h('tr', { key: `wo-${index}` }, [
+        h('td', { key: 'pelanggan' }, item.nama_pelanggan || '-'),
+        h('td', { key: 'tahap' }, renderStatusBadge(item.tahap || '-')),
+        h('td', { key: 'teknisi' }, item.nama_teknisi || '-'),
+        h('td', { key: 'tanggal' }, item.tanggal || '-')
+      ]))
+    : [h('tr', { key: 'empty' }, [h('td', { colSpan: 4, className: 'muted', key: 'text' }, 'Belum ada work order aktif.')])];
+
+  const monitoringTicketRows = monitoringTickets.length
+    ? monitoringTickets.map((item, index) => h('tr', { key: `ticket-${index}` }, [
+        h('td', { key: 'nomor' }, item.nomor_tiket || '-'),
+        h('td', { key: 'pelapor' }, item.nama_pelapor || '-'),
+        h('td', { key: 'status' }, renderStatusBadge(item.status_label || '-')),
+        h('td', { key: 'jam' }, item.jam || '-')
+      ]))
+    : [h('tr', { key: 'empty' }, [h('td', { colSpan: 4, className: 'muted', key: 'text' }, 'Belum ada tiket terbuka.')])];
+
+  const monitoringActivityItems = monitoringActivities.length
+    ? monitoringActivities.map((item, index) => h('div', { className: 'act-item', key: `monitoring-activity-${index}` }, [
+        h('div', { className: 'act-dot-wrap', key: 'dotwrap' }, [
+          h('div', { className: item.jenis === 'ticket' ? 'act-dot red' : 'act-dot green', key: 'dot' })
+        ]),
+        h('div', { className: 'act-body', key: 'main' }, [
+          h('div', { className: 'act-title', key: 'title' }, item.judul || '-'),
+          h('div', { className: 'act-desc', key: 'desc' }, cleanMonitoringText(item.deskripsi || '-'))
+        ]),
+        h('div', { className: 'activity-time', key: 'time' }, item.waktu || '-')
+      ]))
+    : [h('div', { className: 'act-item', key: 'empty' }, [
+        h('div', { className: 'act-body', key: 'body' }, [
+          h('div', { className: 'act-desc', key: 'desc' }, 'Belum ada aktivitas monitoring hari ini.')
+        ])
+      ])];
+
+  let monitoringContent;
+  if (monitoringState.status === 'loading' && !monitoringState.payload) {
+    monitoringContent = h(DashboardLoading);
+  } else if (monitoringState.status === 'unauthorized') {
+    monitoringContent = h(StateCard, {
+      title: 'Sesi belum tersedia',
+      message: monitoringState.message,
+      primary: { href: './login.html', label: 'Masuk' },
+      secondary: { label: 'Coba Lagi', onClick: loadMonitoring }
+    });
+  } else if (monitoringState.status === 'error' && !monitoringState.payload) {
+    monitoringContent = h(StateCard, {
+      title: 'Gagal memuat monitoring',
+      message: monitoringState.message,
+      secondary: { label: 'Muat Ulang Monitoring', onClick: loadMonitoring }
+    });
+  } else {
+    monitoringContent = h(ReactLib.Fragment, null, [
+      h('div', { className: 'stats-grid', style: { gridTemplateColumns: 'repeat(3, minmax(0, 1fr))' }, key: 'stats' }, [
+        h('div', { className: 'stat-card', key: 'so' }, [
+          h('div', { className: 'stat-top', key: 'top' }, [
+            h('div', { key: 'copy' }, [
+              h('div', { className: 'stat-label', key: 'label' }, 'SO Menunggu Validasi'),
+              h('div', { className: 'stat-value', key: 'value' }, String(monitoringSummary.sales_order || 0)),
+              h('span', { className: 'stat-change', key: 'change' }, 'Perlu follow up admin')
+            ]),
+            h('div', { className: 'stat-icon-wrap', style: { background: 'rgba(59,130,246,0.1)', color: '#3b82f6' }, key: 'icon' }, 'SO')
+          ]),
+          h('div', { className: 'sparkline', key: 'spark' }, [42,55,48,70,62,78,95].map((height, index) => h('span', { className: index === 6 ? 'hi' : '', style: { height: `${height}%` }, key: height + '-' + index })))
+        ]),
+        h('div', { className: 'stat-card', key: 'wo' }, [
+          h('div', { className: 'stat-top', key: 'top' }, [
+            h('div', { key: 'copy' }, [
+              h('div', { className: 'stat-label', key: 'label' }, 'Work Order Aktif'),
+              h('div', { className: 'stat-value', key: 'value' }, String(monitoringSummary.work_order || 0)),
+              h('span', { className: 'stat-change', key: 'change' }, 'Survey, penarikan, approve')
+            ]),
+            h('div', { className: 'stat-icon-wrap', style: { background: 'rgba(34,197,94,0.1)', color: '#22c55e' }, key: 'icon' }, 'WO')
+          ]),
+          h('div', { className: 'sparkline', key: 'spark' }, [30,40,58,65,72,82,90].map((height, index) => h('span', { className: index === 6 ? 'hi' : '', style: { height: `${height}%` }, key: height + '-' + index })))
+        ]),
+        h('div', { className: 'stat-card', key: 'baru' }, [
+          h('div', { className: 'stat-top', key: 'top' }, [
+            h('div', { key: 'copy' }, [
+              h('div', { className: 'stat-label', key: 'label' }, 'WO Baru'),
+              h('div', { className: 'stat-value', key: 'value' }, String(monitoringSummary.tiket_baru || 0)),
+              h('span', { className: 'stat-change', key: 'change' }, 'Menunggu diproses')
+            ]),
+            h('div', { className: 'stat-icon-wrap', style: { background: 'rgba(249,115,22,0.1)', color: '#f97316' }, key: 'icon' }, '!')
+          ]),
+          h('div', { className: 'sparkline', key: 'spark' }, [78,66,54,48,36,30,24].map((height, index) => h('span', { className: index === 6 ? 'hi' : '', style: { height: `${height}%` }, key: height + '-' + index })))
+        ]),
+        h('div', { className: 'stat-card', key: 'aktif' }, [
+          h('div', { className: 'stat-top', key: 'top' }, [
+            h('div', { key: 'copy' }, [
+              h('div', { className: 'stat-label', key: 'label' }, 'Pelanggan Aktif'),
+              h('div', { className: 'stat-value', key: 'value' }, String(monitoringSummary.pelanggan_aktif || 0)),
+              h('span', { className: 'stat-change', key: 'change' }, 'Database aktif saat ini')
+            ]),
+            h('div', { className: 'stat-icon-wrap', style: { background: 'rgba(14,165,233,0.1)', color: '#0ea5e9' }, key: 'icon' }, 'ON')
+          ]),
+          h('div', { className: 'sparkline', key: 'spark' }, [48,56,61,68,74,86,100].map((height, index) => h('span', { className: index === 6 ? 'hi' : '', style: { height: `${height}%` }, key: height + '-' + index })))
+        ]),
+        h('div', { className: 'stat-card', key: 'proses' }, [
+          h('div', { className: 'stat-top', key: 'top' }, [
+            h('div', { key: 'copy' }, [
+              h('div', { className: 'stat-label', key: 'label' }, 'WO Proses'),
+              h('div', { className: 'stat-value', key: 'value' }, String(monitoringSummary.tiket_proses || 0)),
+              h('span', { className: 'stat-change', key: 'change' }, 'Sedang ditangani')
+            ]),
+            h('div', { className: 'stat-icon-wrap', style: { background: 'rgba(168,85,247,0.1)', color: '#a855f7' }, key: 'icon' }, 'PR')
+          ]),
+          h('div', { className: 'sparkline', key: 'spark' }, [34,42,51,62,70,81,90].map((height, index) => h('span', { className: index === 6 ? 'hi' : '', style: { height: `${height}%` }, key: height + '-' + index })))
+        ]),
+        h('div', { className: 'stat-card', key: 'aktivasi' }, [
+          h('div', { className: 'stat-top', key: 'top' }, [
+            h('div', { key: 'copy' }, [
+              h('div', { className: 'stat-label', key: 'label' }, 'Aktivasi Hari Ini'),
+              h('div', { className: 'stat-value', key: 'value' }, String(monitoringSummary.aktivasi_hari_ini || 0)),
+              h('span', { className: 'stat-change', key: 'change' }, 'Pelanggan aktif baru hari ini')
+            ]),
+            h('div', { className: 'stat-icon-wrap', style: { background: 'rgba(16,185,129,0.1)', color: '#10b981' }, key: 'icon' }, 'OK')
+          ]),
+          h('div', { className: 'sparkline', key: 'spark' }, [20,28,38,44,56,68,82].map((height, index) => h('span', { className: index === 6 ? 'hi' : '', style: { height: `${height}%` }, key: height + '-' + index })))
+        ])
+      ]),
+      h('div', { className: 'row2', style: { marginTop: '12px' }, key: 'tables-top' }, [
+        h(DashboardTable, {
+          key: 'soTable',
+          title: 'SO Menunggu Validasi',
+          subtitle: 'Daftar sales order yang masih antre',
+          headers: ['Pelanggan', 'Cabang', 'Marketing', 'Tanggal'],
+          rows: monitoringSalesRows,
+          icon: 'SO'
+        }),
+        h(DashboardTable, {
+          key: 'woTable',
+          title: 'Work Order Aktif',
+          subtitle: 'Pekerjaan yang sedang berjalan',
+          headers: ['Pelanggan', 'Tahap', 'Teknisi', 'Tanggal'],
+          rows: monitoringWorkRows,
+          icon: 'WO'
+        })
+      ]),
+      h('div', { className: 'row2', style: { gridTemplateColumns: '1.4fr 1fr', marginTop: '12px' }, key: 'tables-bottom' }, [
+        h(DashboardTable, {
+          key: 'ticketTable',
+          title: 'Tiket Terbuka',
+          subtitle: 'WO terbuka dari kategori IKR, gangguan, dan lainnya',
+          headers: ['Tiket', 'Pelapor', 'Status', 'Jam'],
+          rows: monitoringTicketRows,
+          icon: 'TK'
+        }),
+        h('div', { className: 'section-card dashboard-card', key: 'activity' }, [
+          h('div', { className: 'sc-head', key: 'head' }, [
+            h('div', { className: 'sc-head-left', key: 'left' }, [
+              h('div', { className: 'sc-icon', key: 'icon' }, 'i'),
+              h('div', { key: 'copy' }, [
+                h('div', { className: 'sc-title', key: 'title' }, 'Aktivitas Hari Ini'),
+                h('div', { className: 'sc-sub', key: 'sub' }, monitoringSummary.tanggal_hari_ini || 'Update hari ini')
+              ])
+            ])
+          ]),
+          h('div', { className: 'activity-list', style: { padding: '8px 26px 20px' }, key: 'body' }, monitoringActivityItems)
+        ])
+      ])
+    ]);
+  }
+
+  const financeContent = h(ReactLib.Fragment, null, [
+    h('div', { className: 'stats-grid', key: 'stats' }, [
+      h('div', { className: 'stat-card', key: 'omset' }, [
+        h('div', { className: 'stat-top', key: 'top' }, [
+          h('div', { key: 'copy' }, [
+            h('div', { className: 'stat-label', key: 'label' }, 'Estimasi Omset'),
+            h('div', { className: 'stat-value', key: 'value' }, formatCurrencyMasked(summary.estimasi_omset || 0, nominalVisible)),
+            h('span', { className: 'stat-change', key: 'change' }, `Bulan ${summary.bulan_tahun || '-'}`)
+          ]),
+          h('div', { className: 'stat-icon-wrap', style: { background: 'rgba(59,130,246,0.1)', color: '#3b82f6' }, key: 'icon' }, 'Rp')
+        ]),
+        h('div', { className: 'sparkline', key: 'spark' }, [40,55,50,70,65,80,100].map((height, index) => h('span', { className: index === 6 ? 'hi' : '', style: { height: `${height}%` }, key: height + '-' + index })))
+      ]),
+      h('div', { className: 'stat-card', key: 'terbayar' }, [
+        h('div', { className: 'stat-top', key: 'top' }, [
+          h('div', { key: 'copy' }, [
+            h('div', { className: 'stat-label', key: 'label' }, 'Total Terbayar'),
+            h('div', { className: 'stat-value', style: { color: '#22c55e' }, key: 'value' }, formatCurrencyMasked(summary.total_terbayar || 0, nominalVisible)),
+            h('span', { className: 'stat-change', key: 'change' }, `${persentase.toFixed(2).replace(/\.00$/, '')}% dari omset`)
+          ]),
+          h('div', { className: 'stat-icon-wrap', style: { background: 'rgba(34,197,94,0.1)', color: '#22c55e' }, key: 'icon' }, 'OK')
+        ]),
+        h('div', { className: 'sparkline', key: 'spark' }, [30,45,60,55,70,85,90].map((height, index) => h('span', { className: index === 6 ? 'hi' : '', style: { height: `${height}%` }, key: height + '-' + index })))
+      ]),
+      h('div', { className: 'stat-card', key: 'belum' }, [
+        h('div', { className: 'stat-top', key: 'top' }, [
+          h('div', { key: 'copy' }, [
+            h('div', { className: 'stat-label', key: 'label' }, 'Belum Bayar'),
+            h('div', { className: 'stat-value', style: { color: 'var(--danger)' }, key: 'value' }, formatCurrencyMasked(summary.belum_bayar || 0, nominalVisible)),
+            h('span', { className: 'stat-change', key: 'change' }, 'Menunggu penagihan')
+          ]),
+          h('div', { className: 'stat-icon-wrap', style: { background: 'rgba(239,68,68,0.1)', color: 'var(--danger)' }, key: 'icon' }, '!')
+        ]),
+        h('div', { className: 'sparkline', key: 'spark' }, [80,70,60,50,40,30,20].map((height, index) => h('span', { className: index === 6 ? 'hi' : '', style: { height: `${height}%` }, key: height + '-' + index })))
+      ]),
+      h('div', { className: 'stat-card', key: 'potongan' }, [
+        h('div', { className: 'stat-top', key: 'top' }, [
+          h('div', { key: 'copy' }, [
+            h('div', { className: 'stat-label', key: 'label' }, 'Total Potongan'),
+            h('div', { className: 'stat-value', key: 'value' }, formatCurrencyMasked(summary.total_potongan || 0, nominalVisible)),
+            h('span', { className: 'stat-change', key: 'change' }, 'Omset - total tagihan')
+          ]),
+          h('div', { className: 'stat-icon-wrap', style: { background: 'rgba(245,158,11,0.1)', color: '#f59e0b' }, key: 'icon' }, '%')
+        ]),
+        h('div', { className: 'sparkline', key: 'spark' }, [20,25,22,28,24,26,30].map((height, index) => h('span', { className: index === 6 ? 'hi' : '', style: { height: `${height}%` }, key: height + '-' + index })))
+      ])
+    ]),
+    h('div', { className: 'row2', style: { marginTop: '12px' }, key: 'tables' }, [
+      h(DashboardTable, {
+        key: 'payments',
+        title: 'Pembayaran Hari Ini',
+        subtitle: `Total hari ini ${formatCurrencyMasked(summary.pembayaran_hari_ini || 0, nominalVisible)}`,
+        headers: ['Pelanggan', 'Metode', 'Jumlah', 'Jam'],
+        rows: paymentRows,
+        icon: 'OK',
+        actionLabel: 'Laporan Kas',
+        cardClassName: 'dashboard-payments-card'
+      }),
+      h(DashboardTable, {
+        key: 'expenses',
+        title: 'Pengeluaran Hari Ini',
+        subtitle: `Total hari ini ${formatCurrencyMasked(summary.pengeluaran_hari_ini || 0, nominalVisible)}`,
+        headers: ['Keperluan', 'Kategori', 'Total'],
+        rows: expenseRows,
+        icon: '-'
+      })
+    ]),
+      h('div', { className: 'row2', style: { gridTemplateColumns: '1.8fr 1fr', marginTop: '12px' }, key: 'bottom' }, [
+      h('div', { className: 'section-card dashboard-card', key: 'ring' }, [
+        h('div', { className: 'sc-head', style: { borderBottom: 'none' }, key: 'head' }, [
+          h('div', { className: 'sc-head-left', key: 'left' }, [
+            h('div', { className: 'sc-icon', key: 'icon' }, '~'),
+            h('div', { key: 'copy' }, [
+              h('div', { className: 'sc-title', key: 'title' }, 'Realisasi Penagihan'),
+              h('div', { className: 'sc-sub', key: 'sub' }, 'Persentase Terbayar')
+            ])
+          ])
+        ]),
+        h('div', { className: 'ring-wrap', key: 'wrap' }, [
+          h('svg', { width: '150', height: '150', viewBox: '0 0 130 130', className: 'ring-svg', key: 'svg' }, [
+            h('defs', { key: 'defs' }, [
+              h('linearGradient', { id: 'rg', x1: '0%', y1: '0%', x2: '100%', y2: '100%', key: 'grad' }, [
+                h('stop', { offset: '0%', stopColor: '#56A8FF', key: 's1' }),
+                h('stop', { offset: '100%', stopColor: '#1C5DC9', key: 's2' })
+              ])
+            ]),
+            h('circle', { className: 'ring-track', cx: '65', cy: '65', r: '52', key: 'track' }),
+            h('circle', { className: 'ring-prog', cx: '65', cy: '65', r: '52', strokeDasharray: circumference, strokeDashoffset: dashOffset, key: 'prog' }),
+            h('text', { className: 'ring-center', x: '65', y: '60', key: 'percent' }, `${persentase.toFixed(0)}%`),
+            h('text', { className: 'ring-sub-text', x: '65', y: '76', key: 'subtext' }, 'Terbayar')
+          ]),
+          h('div', { className: 'ring-stats', key: 'stats' }, [
+            h('div', { className: 'ring-stat', key: 'terbayar' }, [
+              h('div', { className: 'ring-stat-val', key: 'val' }, formatCurrencyMasked(summary.total_terbayar || 0, nominalVisible)),
+              h('div', { className: 'ring-stat-lbl', key: 'lbl' }, 'Terbayar')
+            ]),
+            h('div', { className: 'ring-stat', key: 'omset' }, [
+              h('div', { className: 'ring-stat-val', key: 'val' }, formatCurrencyMasked(summary.estimasi_omset || 0, nominalVisible)),
+              h('div', { className: 'ring-stat-lbl', key: 'lbl' }, 'Omset')
+            ])
+          ])
+        ])
+      ]),
+      h('div', { className: 'section-card dashboard-card', key: 'activity' }, [
+        h('div', { className: 'sc-head', key: 'head' }, [
+          h('div', { className: 'sc-head-left', key: 'left' }, [
+            h('div', { className: 'sc-icon', key: 'icon' }, 'i'),
+            h('div', { key: 'copy' }, [
+              h('div', { className: 'sc-title', key: 'title' }, 'Aktivitas Terbaru'),
+              h('div', { className: 'sc-sub', key: 'sub' }, 'Log sistem terakhir')
+            ])
+          ])
+        ]),
+        h('div', { className: 'activity-list', style: { padding: '8px 26px 20px' }, key: 'body' }, activities.length
+          ? activities.map((item, index) => h('div', { className: 'act-item', key: `activity-${index}` }, [
+              h('div', { className: 'act-dot-wrap', key: 'dotwrap' }, [
+                h('div', { className: item.jenis === 'expense' ? 'act-dot red' : 'act-dot green', key: 'dot' })
+              ]),
+              h('div', { className: 'act-body', key: 'main' }, [
+                h('div', { className: 'act-title', key: 'title' }, item.judul || '-'),
+                h('div', { className: 'act-desc', key: 'desc' }, maskRupiahInText(item.deskripsi || '-', nominalVisible))
+              ]),
+              h('div', { className: 'activity-time', key: 'time' }, item.waktu || '-')
+            ]))
+          : [h('div', { className: 'act-item', key: 'empty' }, [
+              h('div', { className: 'act-body', key: 'body' }, [
+                h('div', { className: 'act-desc', key: 'desc' }, 'Belum ada aktivitas terbaru hari ini.')
+              ])
+            ])])
+      ])
+    ])
+  ]);
+
+  const showToolbar = (canFinanceDashboard && canMonitoringDashboard) || activeVariant === 'finance';
+
+  return h(ReactLib.Fragment, null, [
+    showToolbar ? h('div', { className: 'dashboard-toolbar', key: 'toolbar' }, [
+      canFinanceDashboard && canMonitoringDashboard
+        ? h('div', { className: 'dashboard-switch', key: 'switch' }, [
+            h('button', {
+              type: 'button',
+              className: activeVariant === 'monitoring' ? 'dashboard-switch-btn active' : 'dashboard-switch-btn',
+              onClick: () => setVariant('monitoring'),
+              key: 'monitoring'
+            }, 'Monitoring'),
+            h('button', {
+              type: 'button',
+              className: activeVariant === 'finance' ? 'dashboard-switch-btn active' : 'dashboard-switch-btn',
+              onClick: () => setVariant('finance'),
+              key: 'finance'
+            }, 'Finance')
+          ])
+        : h('div', { className: 'dashboard-switch', key: 'switch-empty' }),
+      activeVariant === 'finance'
+        ? h('button', {
+            className: 'link-button dashboard-amount-toggle',
+            type: 'button',
+            onClick: () => setNominalVisible((current) => !current),
+            key: 'toggle'
+          }, nominalVisible ? 'Sembunyikan' : 'Lihat')
+        : h('div', { className: 'dashboard-toolbar-spacer', key: 'spacer' })
+    ]) : null,
+    activeVariant === 'monitoring' ? monitoringContent : financeContent
+  ]);
+}

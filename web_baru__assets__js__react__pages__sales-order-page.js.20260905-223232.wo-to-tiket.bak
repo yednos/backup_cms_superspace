@@ -1,0 +1,2232 @@
+import { LegacyRetailSalesOrder } from './sales-order-retail-legacy.js?v=20260706-so-message1';
+import { getConfiguredApiBase } from '../config.js?v=20260420-0940';
+
+const ReactLib = window.React;
+const h = ReactLib.createElement;
+
+let salesOrderTesseractPromise = null;
+
+function ensureSalesOrderTesseract() {
+  if (window.Tesseract && typeof window.Tesseract.recognize === 'function') {
+    return Promise.resolve(window.Tesseract);
+  }
+  if (salesOrderTesseractPromise) return salesOrderTesseractPromise;
+  salesOrderTesseractPromise = new Promise((resolve, reject) => {
+    const existing = document.getElementById('salesOrderTesseractJs');
+    if (existing) {
+      existing.addEventListener('load', () => resolve(window.Tesseract), { once: true });
+      existing.addEventListener('error', () => reject(new Error('Gagal memuat OCR')), { once: true });
+      return;
+    }
+    const script = document.createElement('script');
+    script.id = 'salesOrderTesseractJs';
+    script.src = 'https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js';
+    script.async = true;
+    script.onload = () => {
+      if (window.Tesseract && typeof window.Tesseract.recognize === 'function') {
+        resolve(window.Tesseract);
+        return;
+      }
+      reject(new Error('OCR tidak tersedia'));
+    };
+    script.onerror = () => reject(new Error('Gagal memuat OCR'));
+    document.head.appendChild(script);
+  });
+  return salesOrderTesseractPromise;
+}
+
+function extractNPWPFromOCRText(text) {
+  const raw = String(text || '');
+  const normalized = raw
+    .replace(/[OoQ]/g, '0')
+    .replace(/[Il|]/g, '1')
+    .replace(/[Ss]/g, '5')
+    .replace(/[Bb]/g, '8');
+  const lines = normalized.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const npwpLine = lines.find((line) => /n\s*p\s*w\s*p/i.test(line));
+  const candidateSource = npwpLine ? `${npwpLine}\n${normalized}` : normalized;
+  const formatted = candidateSource.match(/\b\d{2}[\s.:-]?\d{3}[\s.:-]?\d{3}[\s.:-]?\d[\s.:-]?\d{3}[\s.:-]?\d{3}\b/);
+  if (formatted) {
+    return formatted[0].replace(/[^\d]/g, '');
+  }
+  const compact = candidateSource.replace(/[^\d]/g, '');
+  const fifteenDigit = compact.match(/\d{15}/);
+  if (!fifteenDigit) return '';
+  return fifteenDigit[0];
+}
+
+function onlyDigits(value) {
+  return String(value || '').replace(/[^\d]/g, '');
+}
+
+function preprocessImageForOCR(file) {
+  return new Promise((resolve) => {
+    if (!file || !window.URL || !document.createElement) {
+      resolve(file);
+      return;
+    }
+    const image = new Image();
+    const url = URL.createObjectURL(file);
+    image.onload = () => {
+      try {
+        const scale = Math.max(2, Math.min(4, 1800 / Math.max(image.width || 1, image.height || 1)));
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(image.width * scale));
+        canvas.height = Math.max(1, Math.round(image.height * scale));
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        ctx.imageSmoothingEnabled = false;
+        ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+        const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        const data = imageData.data;
+        for (let i = 0; i < data.length; i += 4) {
+          const gray = (data[i] * 0.299) + (data[i + 1] * 0.587) + (data[i + 2] * 0.114);
+          const contrasted = Math.max(0, Math.min(255, ((gray - 128) * 1.75) + 128));
+          const value = contrasted > 165 ? 255 : contrasted < 95 ? 0 : contrasted;
+          data[i] = value;
+          data[i + 1] = value;
+          data[i + 2] = value;
+        }
+        ctx.putImageData(imageData, 0, 0);
+        canvas.toBlob((blob) => {
+          URL.revokeObjectURL(url);
+          resolve(blob || file);
+        }, 'image/png');
+      } catch (error) {
+        URL.revokeObjectURL(url);
+        resolve(file);
+      }
+    };
+    image.onerror = () => {
+      URL.revokeObjectURL(url);
+      resolve(file);
+    };
+    image.src = url;
+  });
+}
+
+async function readNPWPFromImage(file) {
+  if (!file) return '';
+  const Tesseract = await ensureSalesOrderTesseract();
+  const preprocessed = await preprocessImageForOCR(file);
+  const options = {
+    tessedit_char_whitelist: '0123456789.NPWPnpwp:- ',
+    preserve_interword_spaces: '1'
+  };
+  const results = await Promise.allSettled([
+    Tesseract.recognize(preprocessed, 'eng', options),
+    Tesseract.recognize(file, 'eng', options)
+  ]);
+  for (const item of results) {
+    const value = item.status === 'fulfilled' ? extractNPWPFromOCRText(item.value?.data?.text || '') : '';
+    if (value) return value;
+  }
+  return '';
+}
+
+function normalizeRole(value) {
+  return String(value || '').toLowerCase().replace(/\s+/g, '_').replace(/-+/g, '_');
+}
+
+function renderBadgeHtml(text, tone) {
+  const className = tone === 'warning'
+    ? 'sales-badge sales-badge-warning'
+    : 'sales-badge sales-badge-process';
+  return h('span', {
+    className,
+    dangerouslySetInnerHTML: { __html: String(text || '-') }
+  });
+}
+
+function hasMeaningfulValue(value) {
+  const text = String(value ?? '').trim().toLowerCase();
+  return text !== '' && text !== '-' && text !== 'null' && text !== 'undefined';
+}
+
+function resolveStoredFileUrl(path) {
+  const raw = String(path || '').trim();
+  if (!raw) return '';
+  if (/^https?:\/\//i.test(raw)) return raw;
+  const normalized = raw.replace(/^\/+/, '');
+  if (/^uploads\//i.test(normalized)) {
+    return getLegacyUploadBaseUrl().replace(/\/+$/, '') + '/' + normalized;
+  }
+  if (/^(registrasi|eviden)\//i.test(normalized)) {
+    return getCdnUploadBaseUrl().replace(/\/+$/, '') + '/' + normalized;
+  }
+  return `../${normalized}`;
+}
+
+function getLegacyUploadBaseUrl() {
+  return 'https://cdn.superspace.id/cms.superspace.id/';
+}
+
+function getCdnUploadBaseUrl() {
+  return 'https://cdn.superspace.id/cms.superspace.id/uploads/';
+}
+
+function actionIcon(name) {
+  const icons = {
+    approve: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5"></path></svg>',
+    reject: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6L6 18"></path><path d="M6 6l12 12"></path></svg>',
+    send: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M22 2L11 13"></path><path d="M22 2l-7 20-4-9-9-4 20-7z"></path></svg>',
+    detail: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>'
+  };
+  return h('span', {
+    className: 'sales-icon-glyph',
+    dangerouslySetInnerHTML: { __html: icons[name] || icons.detail }
+  });
+}
+
+function actionButton(name, className, title, onClick, key) {
+  return h('span', { className: 'ui-tooltip', 'data-tooltip': title || '', key }, [
+    h('button', {
+      className,
+      type: 'button',
+      onClick,
+      key: 'button'
+    }, actionIcon(name))
+  ]);
+}
+
+function buildPaginationItems(currentPage, totalPage) {
+  const safeTotal = Math.max(1, Number(totalPage || 1));
+  const safeCurrent = Math.min(safeTotal, Math.max(1, Number(currentPage || 1)));
+  const pages = [];
+  if (safeTotal <= 7) {
+    for (let page = 1; page <= safeTotal; page += 1) pages.push(page);
+    return pages;
+  }
+  const start = Math.max(2, safeCurrent - 1);
+  const end = Math.min(safeTotal - 1, safeCurrent + 1);
+  pages.push(1);
+  if (start > 2) pages.push('ellipsis-left');
+  for (let page = start; page <= end; page += 1) pages.push(page);
+  if (end < safeTotal - 1) pages.push('ellipsis-right');
+  pages.push(safeTotal);
+  return pages;
+}
+
+const WEB_BARU_GOOGLE_MAPS_API_KEY = 'AIzaSyDgZb6uj3SB13UugQVKFXd5iFYWfX7Haxw';
+let webBaruGoogleMapsPromise = null;
+
+function ensureWebBaruGoogleMaps() {
+  if (window.google && window.google.maps) {
+    return Promise.resolve(window.google.maps);
+  }
+  if (webBaruGoogleMapsPromise) {
+    return webBaruGoogleMapsPromise;
+  }
+
+  webBaruGoogleMapsPromise = new Promise((resolve, reject) => {
+    window.gm_authFailure = () => {
+      reject(new Error('Google Maps menolak API key atau referrer.'));
+    };
+    const existing = document.getElementById('webBaruGoogleMapsJs');
+    if (existing) {
+      existing.addEventListener('load', () => {
+        if (window.google && window.google.maps) {
+          resolve(window.google.maps);
+          return;
+        }
+        reject(new Error('Google Maps tidak tersedia'));
+      }, { once: true });
+      existing.addEventListener('error', () => reject(new Error('Gagal memuat Google Maps')), { once: true });
+      return;
+    }
+
+    const script = document.createElement('script');
+    script.id = 'webBaruGoogleMapsJs';
+    script.src = `https://maps.googleapis.com/maps/api/js?key=${encodeURIComponent(WEB_BARU_GOOGLE_MAPS_API_KEY)}`;
+    script.async = true;
+    script.defer = true;
+    script.onload = () => {
+      if (window.google && window.google.maps) {
+        resolve(window.google.maps);
+        return;
+      }
+      reject(new Error('Google Maps tidak tersedia'));
+    };
+    script.onerror = () => reject(new Error('Gagal memuat Google Maps'));
+    document.body.appendChild(script);
+  });
+
+  return webBaruGoogleMapsPromise;
+}
+
+function parseCoordinateValue(value) {
+  const parts = String(value || '').split(',');
+  if (parts.length !== 2) return null;
+  const lat = Number(parts[0].trim());
+  const lng = Number(parts[1].trim());
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+  return { lat, lng };
+}
+
+function haversineMeters(lat1, lng1, lat2, lng2) {
+  const toRad = (deg) => (Number(deg) * Math.PI) / 180;
+  const earthRadius = 6371000;
+  const dLat = toRad(Number(lat2) - Number(lat1));
+  const dLng = toRad(Number(lng2) - Number(lng1));
+  const a = Math.sin(dLat / 2) ** 2
+    + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return earthRadius * c;
+}
+
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#039;');
+}
+
+function getGoogleUserIcon() {
+  return {
+    path: window.google.maps.SymbolPath.CIRCLE,
+    fillColor: '#0f172a',
+    fillOpacity: 1,
+    strokeColor: '#ffffff',
+    strokeWeight: 3,
+    scale: 9
+  };
+}
+
+function getGoogleOdpMarkerIcon(item, isSelected = false) {
+  const hasPort = Number(item?.port_kosong || 0) > 0;
+  const color = isSelected ? '#f59e0b' : (hasPort ? '#16a34a' : '#dc2626');
+  return {
+    path: 'M12 2C8.13 2 5 5.13 5 9c0 5.25 7 13 7 13s7-7.75 7-13c0-3.87-3.13-7-7-7z',
+    fillColor: color,
+    fillOpacity: 1,
+    strokeColor: '#ffffff',
+    strokeWeight: 2,
+    scale: isSelected ? 1.7 : 1.45,
+    anchor: new window.google.maps.Point(12, 22),
+    labelOrigin: new window.google.maps.Point(12, 9)
+  };
+}
+
+function buildGoogleOdpPopupHtml(item) {
+  const distanceMeters = Number(item?.route_distance_meter || item?.distance_meter || 0);
+  const distanceLabel = distanceMeters >= 1000
+    ? `${(distanceMeters / 1000).toFixed(2)} km`
+    : `${Math.round(distanceMeters)} meter`;
+  return `
+    <div style="min-width:240px;line-height:1.45;padding-top:2px;">
+      <div style="font-size:14px;font-weight:800;color:#0f172a;">${escapeHtml(item?.nomor_odp || '-')}</div>
+      <div style="font-size:12px;color:#475569;margin-top:2px;">${escapeHtml(item?.nama_odp || '-')}</div>
+      <div style="font-size:12px;color:#64748b;margin-top:6px;">${escapeHtml(item?.nama_cabang || '-')}</div>
+      <div style="margin-top:10px;padding:8px 10px;border-radius:10px;border:1px solid #fecaca;background:#fff5f5;font-size:12px;color:#b91c1c;">
+        Jarak via jalan: ${escapeHtml(distanceLabel)}
+      </div>
+      <div style="margin-top:8px;font-size:11px;color:#166534;">
+        Aktif ${Number(item?.pelanggan_aktif || 0)} | Dismantle ${Number(item?.pelanggan_dismantle || 0)} | Port kosong ${Number(item?.port_kosong || 0)}
+      </div>
+    </div>
+  `;
+}
+
+function waitForMapHostReady(host, timeoutMs = 3000) {
+  return new Promise((resolve, reject) => {
+    const startedAt = Date.now();
+    const tick = () => {
+      if (host && Number(host.offsetWidth || 0) > 40 && Number(host.offsetHeight || 0) > 40) {
+        resolve(host);
+        return;
+      }
+      if ((Date.now() - startedAt) >= timeoutMs) {
+        reject(new Error('Container peta belum siap dirender.'));
+        return;
+      }
+      window.requestAnimationFrame(tick);
+    };
+    tick();
+  });
+}
+
+function renderModal(title, subtitle, content, onClose, wide = false) {
+  return h('div', { className: 'modal-backdrop', onClick: onClose }, [
+    h('div', {
+      className: wide ? 'modal-card modal-card-wide' : 'modal-card',
+      onClick: (event) => event.stopPropagation(),
+      key: 'card'
+    }, [
+      h('div', { className: 'modal-head', key: 'head' }, [
+        h('div', { key: 'copy' }, [
+          h('div', { className: 'modal-title', key: 'title' }, title),
+          subtitle ? h('div', { className: 'modal-sub', key: 'sub' }, subtitle) : null
+        ]),
+        h('button', { className: 'modal-close', type: 'button', onClick: onClose, key: 'close' }, 'X')
+      ]),
+      h('div', { className: 'modal-body', key: 'body' }, content)
+    ])
+  ]);
+}
+
+function ContractPreviewModal({ url, loading, onClose, onLoaded }) {
+  const iframeRef = ReactLib.useRef(null);
+  const handlePrint = ReactLib.useCallback(() => {
+    const frameWindow = iframeRef.current?.contentWindow;
+    if (!frameWindow) return;
+    frameWindow.focus();
+    frameWindow.print();
+  }, []);
+
+  return h('div', { className: 'modal-backdrop', onClick: onClose }, [
+    h('div', {
+      className: 'modal-card',
+      style: { width: 'min(1180px, calc(100vw - 24px))', maxWidth: '1180px', maxHeight: 'calc(100vh - 24px)', overflow: 'hidden' },
+      onClick: (event) => event.stopPropagation(),
+      key: 'card'
+    }, [
+      h('div', { className: 'modal-head', key: 'head' }, [
+        h('div', { key: 'copy' }, [
+          h('div', { className: 'modal-title', key: 'title' }, 'Preview Kontrak Berlangganan'),
+          h('div', { className: 'modal-sub', key: 'sub' }, 'Kontrak dibuka di dalam aplikasi')
+        ]),
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px' }, key: 'actions' }, [
+          h('button', { className: 'btn btn-primary', type: 'button', onClick: handlePrint, key: 'print' }, 'Print / Simpan PDF'),
+          h('button', { className: 'modal-close', type: 'button', onClick: onClose, key: 'close' }, 'X')
+        ])
+      ]),
+      h('div', { className: 'modal-body', style: { paddingTop: '12px', overflow: 'hidden' }, key: 'body' }, [
+        loading ? h('div', { className: 'loading-state', style: { marginBottom: '10px' }, key: 'loading' }, [
+          h('div', { className: 'loading-spinner', key: 'spinner' }),
+          h('div', { className: 'loading-copy', key: 'copy' }, [
+            h('strong', { key: 'title' }, 'Loading'),
+            h('span', { key: 'sub' }, 'Menyiapkan preview kontrak.')
+          ])
+        ]) : null,
+        h('div', { style: { border: '1px solid #dbe5f4', borderRadius: '12px', overflow: 'hidden', background: '#fff' }, key: 'frame-wrap' }, [
+          h('iframe', {
+            ref: iframeRef,
+            title: 'Kontrak Berlangganan Netsmile SOHO',
+            src: url || 'about:blank',
+            onLoad: onLoaded,
+            style: { width: '100%', height: 'calc(100vh - 170px)', border: '0', display: 'block' },
+            key: 'frame'
+          })
+        ])
+      ])
+    ])
+  ]);
+}
+
+function emptyCreateState() {
+  return {
+    open: false,
+    loading: false,
+    message: '',
+    activeTab: 'ikr',
+    step: 1,
+    retailEnabled: false,
+    corporateEnabled: false,
+    sohoTifEnabled: false,
+    retailSubmitting: false,
+    corporateSubmitting: false,
+    sohoTifSubmitting: false,
+    options: {
+      cabangList: [],
+      marketingList: [],
+      paketList: [],
+      profiles: [],
+      corporateCabangs: [],
+      corporateMarketingList: [],
+      sohoTifCabangs: [],
+      sohoTifMarketingList: [],
+      sohoTifPaketList: []
+    },
+    retail: {
+      koordinat: '',
+      cabang: '',
+      odp: '',
+      odpSearch: '',
+      odpItems: [],
+      selectedOdp: null,
+      marketing: '',
+      paket: '',
+      nama_pelanggan: '',
+      alamat: '',
+      no_telp: '',
+      email: '',
+      foto_ktp: null,
+      foto_bangunan: null,
+      gpsInfo: '',
+      gpsPrecision: '',
+      gpsLoading: false
+    },
+    corporate: {
+      cabang: '',
+      marketing_id: '',
+      nama_pelanggan: '',
+      no_telp: '',
+      alamat: '',
+      bandwith: '',
+      harga: '',
+      tgl_aktif: new Date().toISOString().slice(0, 10),
+      jatuh_tempo: '7',
+      status_berlangganan: '-2'
+    },
+    sohoTif: {
+      cabang: '',
+      marketing_id: '',
+      paket: '',
+      nama_company: '',
+      npwp: '',
+      foto_npwp: null,
+      npwpOcrStatus: '',
+      pic: '',
+      alamat: '',
+      no_telp: '',
+      no_wa_alternatif: '',
+      email: '',
+      koordinat: '',
+      foto_ktp: null,
+      foto_bangunan: null
+    }
+  };
+}
+
+function LegacyPhotoCard({ label, path, onPreview, imageIndex = 0, masked = false }) {
+  const [loaded, setLoaded] = ReactLib.useState(false);
+  const [failed, setFailed] = ReactLib.useState(false);
+  const [retryNonce, setRetryNonce] = ReactLib.useState(0);
+  const safeUrl = resolveStoredFileUrl(path);
+  const imageSrc = retryNonce > 0
+    ? `${safeUrl}${safeUrl.includes('?') ? '&' : '?'}retry=${retryNonce}`
+    : safeUrl;
+  if (!safeUrl) {
+    return h('div', { className: 'sales-photo-wrap' }, [
+      h('div', { className: 'sales-detail-label', key: 'label' }, label),
+      h('div', { className: 'sales-photo-empty', key: 'empty' }, 'Belum ada upload')
+    ]);
+  }
+  return h('div', { className: 'sales-photo-wrap' }, [
+    h('div', { className: 'sales-detail-label', key: 'label' }, label),
+    h('div', { className: 'sales-photo-card', key: 'card' }, [
+      h('button', {
+        type: 'button',
+        className: 'sales-photo-trigger',
+        onClick: () => onPreview && onPreview(imageIndex),
+        key: 'link'
+      }, [
+        !loaded && !failed ? h('div', { className: 'sales-photo-skeleton', key: 'skeleton' }) : null,
+        h('img', {
+          src: imageSrc,
+          alt: label,
+          className: 'sales-photo-img',
+          key: 'img',
+          style: {
+            opacity: loaded ? 1 : 0,
+            transition: 'opacity .2s ease',
+            filter: masked ? 'blur(16px)' : 'none'
+          },
+          onContextMenu: masked ? (event) => event.preventDefault() : undefined,
+          onDragStart: masked ? (event) => event.preventDefault() : undefined,
+          onLoad: () => setLoaded(true),
+          onError: () => {
+            setFailed(true);
+            setLoaded(false);
+          }
+        }),
+        failed ? h('div', {
+          key: 'failed',
+          style: {
+            position: 'absolute',
+            inset: '0',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '8px',
+            alignItems: 'center',
+            justifyContent: 'center',
+            background: 'rgba(248,250,252,.92)',
+            color: '#64748b',
+            fontSize: '12px',
+            fontWeight: '600'
+          }
+        }, [
+          h('div', { key: 'text' }, 'Gagal memuat'),
+          h('button', {
+            type: 'button',
+            className: 'link-button',
+            key: 'retry',
+            title: 'Muat Ulang',
+            'aria-label': 'Muat Ulang',
+            onClick: (event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              setFailed(false);
+              setLoaded(false);
+              setRetryNonce(Date.now());
+            },
+            style: { display: 'inline-flex', alignItems: 'center', padding: '4px 10px' }
+          }, h('span', { key: 'icon', 'aria-hidden': 'true' }, '\u21BB'))
+        ]) : null
+      ]),
+      h('div', { className: 'sales-inline-actions', key: 'actions' }, [
+        h('button', {
+          type: 'button',
+          className: 'link-button',
+          onClick: () => onPreview && onPreview(imageIndex),
+          key: 'open'
+        }, 'Zoom Gambar')
+      ])
+    ])
+  ]);
+}
+
+function ImagePreviewModal({ image, onClose }) {
+  if (!image || !image.url) return null;
+  return h('div', { className: 'image-preview-backdrop', onClick: onClose }, [
+    h('div', {
+      className: 'image-preview-card',
+      onClick: (event) => event.stopPropagation(),
+      key: 'card'
+    }, [
+      h('div', { className: 'image-preview-head', key: 'head' }, [
+        h('div', { className: 'image-preview-title', key: 'title' }, image.label || 'Preview Gambar'),
+        h('button', { className: 'modal-close', type: 'button', onClick: onClose, key: 'close' }, '\u00D7')
+      ]),
+      h('div', { className: 'image-preview-body', key: 'body' }, [
+        h('img', { src: image.url, alt: image.label || 'Preview Gambar', className: 'image-preview-img', key: 'img' })
+      ])
+    ])
+  ]);
+}
+
+function GalleryPreviewModal({ images, initialIndex = 0, onClose }) {
+  const gallery = Array.isArray(images) ? images.filter((item) => item && item.url) : [];
+  const [activeIndex, setActiveIndex] = ReactLib.useState(() => {
+    if (!gallery.length) return 0;
+    const normalized = Number(initialIndex || 0);
+    if (normalized < 0) return 0;
+    if (normalized >= gallery.length) return gallery.length - 1;
+    return normalized;
+  });
+  const [scale, setScale] = ReactLib.useState(1);
+  const activeImage = gallery[activeIndex] || null;
+
+  ReactLib.useEffect(() => {
+    setScale(1);
+  }, [activeIndex]);
+
+  ReactLib.useEffect(() => {
+    if (!activeImage) return undefined;
+    const handleKeyDown = (event) => {
+      if (event.key === 'Escape') {
+        onClose();
+        return;
+      }
+      if (gallery.length > 1 && event.key === 'ArrowRight') {
+        setActiveIndex((current) => (current + 1) % gallery.length);
+      }
+      if (gallery.length > 1 && event.key === 'ArrowLeft') {
+        setActiveIndex((current) => (current - 1 + gallery.length) % gallery.length);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [activeImage, gallery.length, onClose]);
+
+  if (!activeImage) return null;
+
+  const updateScale = (nextScale) => {
+    const normalized = Math.max(1, Math.min(4, Number(nextScale) || 1));
+    setScale(Number(normalized.toFixed(2)));
+  };
+
+  const handleWheel = (event) => {
+    event.preventDefault();
+    const delta = event.deltaY < 0 ? 0.2 : -0.2;
+    updateScale(scale + delta);
+  };
+
+  return h('div', { className: 'image-preview-backdrop', onClick: onClose }, [
+    h('div', {
+      className: 'image-preview-card',
+      onClick: (event) => event.stopPropagation(),
+      key: 'card'
+    }, [
+      h('div', { className: 'image-preview-head', key: 'head' }, [
+        h('div', { className: 'image-preview-head-left', key: 'left' }, [
+          h('div', { className: 'image-preview-title', key: 'title' }, activeImage.label || 'Preview Gambar'),
+          gallery.length > 1 ? h('div', { className: 'image-preview-counter', key: 'counter' }, `${activeIndex + 1} / ${gallery.length}`) : null
+        ]),
+        h('div', { className: 'image-preview-toolbar', key: 'toolbar' }, [
+          h('button', {
+            className: 'image-preview-toolbtn',
+            type: 'button',
+            onClick: () => updateScale(scale - 0.2),
+            disabled: scale <= 1,
+            key: 'zoom-out'
+          }, '-'),
+          h('div', { className: 'image-preview-zoomlabel', key: 'zoom-label' }, `${Math.round(scale * 100)}%`),
+          h('button', {
+            className: 'image-preview-toolbtn',
+            type: 'button',
+            onClick: () => updateScale(scale + 0.2),
+            disabled: scale >= 4,
+            key: 'zoom-in'
+          }, '+'),
+          h('button', { className: 'modal-close', type: 'button', onClick: onClose, key: 'close' }, 'X')
+        ])
+      ]),
+      h('div', { className: 'image-preview-body', key: 'body' }, [
+        gallery.length > 1 ? h('button', {
+          type: 'button',
+          className: 'image-preview-nav image-preview-nav-prev',
+          onClick: () => setActiveIndex((current) => (current - 1 + gallery.length) % gallery.length),
+          key: 'prev'
+        }, '\u2039') : null,
+        h('div', { className: 'image-preview-stage', onWheel: handleWheel, key: 'stage' }, [
+          h('img', {
+            src: activeImage.url,
+            alt: activeImage.label || 'Preview Gambar',
+            className: 'image-preview-img',
+            style: { transform: `scale(${scale})` },
+            key: 'img'
+          })
+        ]),
+        gallery.length > 1 ? h('button', {
+          type: 'button',
+          className: 'image-preview-nav image-preview-nav-next',
+          onClick: () => setActiveIndex((current) => (current + 1) % gallery.length),
+          key: 'next'
+        }, '\u203A') : null
+      ])
+    ])
+  ]);
+}
+
+function LegacyRingStat(label, value) {
+  return h('div', { className: 'sales-detail-item', key: label }, [
+    h('div', { className: 'sales-detail-value', key: 'value' }, value || '-'),
+    h('div', { className: 'sales-detail-label', key: 'label' }, label)
+  ]);
+}
+
+function RetailGoogleMap({
+  visible,
+  koordinat,
+  selectedOdp,
+  odpItems,
+  onCoordinateChange,
+  onSelectOdp,
+  onMapError
+}) {
+  const hostRef = ReactLib.useRef(null);
+  const stateRef = ReactLib.useRef({
+    map: null,
+    host: null,
+    customerMarker: null,
+    odpMarkers: [],
+    centerPin: null,
+    syncing: false,
+    infoWindow: null
+  });
+
+  ReactLib.useEffect(() => {
+    if (!visible) return undefined;
+    let cancelled = false;
+
+    const init = async () => {
+      const host = hostRef.current;
+      if (!host) return;
+      try {
+        await ensureWebBaruGoogleMaps();
+        await waitForMapHostReady(host);
+        if (cancelled) return;
+
+        if (!stateRef.current.map || stateRef.current.host !== host) {
+          host.innerHTML = '';
+          const initial = parseCoordinateValue(koordinat) || { lat: -10.1772, lng: 123.6070 };
+          const map = new window.google.maps.Map(host, {
+            center: initial,
+            zoom: koordinat ? 16 : 12,
+            mapTypeControl: false,
+            streetViewControl: false,
+            fullscreenControl: false
+          });
+
+          const centerPin = document.createElement('div');
+          centerPin.className = 'sales-map-center-pin';
+          centerPin.innerHTML = '<div class="sales-map-center-pin-dot"></div>';
+          host.style.position = 'relative';
+          host.appendChild(centerPin);
+
+          map.addListener('dragend', () => {
+            if (stateRef.current.syncing) {
+              stateRef.current.syncing = false;
+              return;
+            }
+            if (selectedOdp) return;
+            const center = map.getCenter();
+            if (center && typeof onCoordinateChange === 'function') {
+              onCoordinateChange(`${Number(center.lat()).toFixed(7)}, ${Number(center.lng()).toFixed(7)}`);
+            }
+          });
+
+          stateRef.current = {
+            map,
+            host,
+            customerMarker: null,
+            odpMarkers: [],
+            centerPin,
+            syncing: false,
+            infoWindow: new window.google.maps.InfoWindow({ disableAutoPan: false })
+          };
+        }
+
+        [80, 220, 500].forEach((delay) => {
+          window.setTimeout(() => {
+            if (!stateRef.current.map) return;
+            const center = stateRef.current.map.getCenter();
+            window.google.maps.event.trigger(stateRef.current.map, 'resize');
+            if (center) stateRef.current.map.setCenter(center);
+          }, delay);
+        });
+      } catch (error) {
+        if (!cancelled && typeof onMapError === 'function') {
+          onMapError(error?.message || 'Gagal memuat peta.');
+        }
+      }
+    };
+
+    init();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [visible]);
+
+  ReactLib.useEffect(() => {
+    if (!visible || !stateRef.current.map) return;
+    const coord = parseCoordinateValue(koordinat);
+    if (!coord) return;
+    const { map } = stateRef.current;
+
+    if (!stateRef.current.customerMarker) {
+      stateRef.current.customerMarker = new window.google.maps.Marker({
+        map,
+        position: coord,
+        title: 'Lokasi Pelanggan',
+        icon: getGoogleUserIcon(),
+        zIndex: 1800
+      });
+    } else {
+      stateRef.current.customerMarker.setPosition(coord);
+    }
+
+    if (selectedOdp) {
+      stateRef.current.customerMarker.setVisible(true);
+      if (stateRef.current.centerPin) stateRef.current.centerPin.style.display = 'none';
+    } else {
+      stateRef.current.customerMarker.setVisible(false);
+      if (stateRef.current.centerPin) stateRef.current.centerPin.style.display = 'flex';
+    }
+
+    stateRef.current.syncing = true;
+    map.setCenter(coord);
+    map.setZoom(Math.max(16, Number(map.getZoom() || 0)));
+  }, [visible, koordinat, selectedOdp]);
+
+  ReactLib.useEffect(() => {
+    if (!visible || !stateRef.current.map) return;
+    const { map, infoWindow } = stateRef.current;
+    stateRef.current.odpMarkers.forEach((entry) => entry?.marker?.setMap?.(null));
+    stateRef.current.odpMarkers = [];
+
+    const bounds = new window.google.maps.LatLngBounds();
+    const customerCoord = parseCoordinateValue(koordinat);
+    if (customerCoord) bounds.extend(customerCoord);
+
+    (Array.isArray(odpItems) ? odpItems : []).forEach((item) => {
+      const coord = parseCoordinateValue(item.koordinat || '');
+      if (!coord) return;
+      const isSelected = String(selectedOdp?.id || '') === String(item.id || '');
+      if (!Number.isFinite(Number(item.distance_meter || 0)) && customerCoord) {
+        item.distance_meter = Math.round(haversineMeters(customerCoord.lat, customerCoord.lng, coord.lat, coord.lng));
+      }
+      const marker = new window.google.maps.Marker({
+        map,
+        position: coord,
+        title: String(item.nomor_odp || 'ODP'),
+        icon: getGoogleOdpMarkerIcon(item, isSelected)
+      });
+      marker.addListener('click', () => {
+        infoWindow.setContent(buildGoogleOdpPopupHtml(item));
+        infoWindow.open({ map, anchor: marker });
+        if (typeof onSelectOdp === 'function') {
+          onSelectOdp(item);
+        }
+      });
+      stateRef.current.odpMarkers.push({ marker, item });
+      bounds.extend(coord);
+    });
+
+    if ((Array.isArray(odpItems) ? odpItems.length : 0) > 0) {
+      map.fitBounds(bounds, 40);
+    }
+  }, [visible, koordinat, odpItems, selectedOdp, onSelectOdp]);
+
+  ReactLib.useEffect(() => {
+    if (visible) return undefined;
+    if (stateRef.current.customerMarker) stateRef.current.customerMarker.setMap(null);
+    stateRef.current.odpMarkers.forEach((entry) => entry?.marker?.setMap?.(null));
+    if (stateRef.current.infoWindow) stateRef.current.infoWindow.close();
+    if (stateRef.current.map) window.google?.maps?.event?.clearInstanceListeners?.(stateRef.current.map);
+    if (stateRef.current.host) stateRef.current.host.innerHTML = '';
+    stateRef.current = {
+      map: null,
+      host: null,
+      customerMarker: null,
+      odpMarkers: [],
+      centerPin: null,
+      syncing: false,
+      infoWindow: null
+    };
+    return undefined;
+  }, [visible]);
+
+  return h('div', { id: 'webBaruIkrSoMap', className: 'sales-live-map', ref: hostRef });
+}
+
+export function SalesOrderPage({ refreshTick = 0 }) {
+  const sessionCaps = Array.isArray(window.APP_SESSION?.capabilities) ? window.APP_SESSION.capabilities : [];
+  const userCaps = Array.isArray(window.APP_SESSION?.user?.capabilities) ? window.APP_SESSION.user.capabilities : [];
+  const userCapabilities = ReactLib.useMemo(
+    () => Array.from(new Set([...sessionCaps, ...userCaps].map((item) => String(item || '').trim()).filter(Boolean))),
+    []
+  );
+  const sessionUser = window.APP_SESSION?.user || {};
+  const [filters, setFilters] = ReactLib.useState({ page: 1, limit: 10, cabang: '', marketing: '', search: '' });
+  const [state, setState] = ReactLib.useState({
+    status: 'loading',
+    rows: [],
+    totalPage: 1,
+    totalData: 0,
+    page: 1,
+    limit: 10,
+    cabangList: [],
+    marketingList: [],
+    message: ''
+  });
+  const [detailModal, setDetailModal] = ReactLib.useState({ open: false, loading: false, technicalLoading: false, data: null, message: '' });
+  const [imagePreview, setImagePreview] = ReactLib.useState({ open: false, images: [], index: 0 });
+  const [rejectModal, setRejectModal] = ReactLib.useState({ open: false, id: '', kind: 'retail', nama: '', alasan: '', submitting: false, message: '' });
+  const [contractPreview, setContractPreview] = ReactLib.useState({ open: false, loading: false, url: '', title: '' });
+  const [createModal, setCreateModal] = ReactLib.useState(emptyCreateState());
+  const searchDebounceRef = ReactLib.useRef(null);
+  const detailRequestRef = ReactLib.useRef(0);
+  const mountedRef = ReactLib.useRef(false);
+  const previousFiltersRef = ReactLib.useRef(filters);
+  const roleNormalized = normalizeRole(sessionUser?.level || '');
+  const currentUserId = String(sessionUser?.id_user || '');
+  const currentUserName = String(sessionUser?.nama_user || 'Marketing Login');
+
+  const canInputSo = userCapabilities.includes('action.sales-order.input-so');
+  const canDetail = userCapabilities.includes('action.sales-order.detail') || userCapabilities.includes('page.sales-order');
+  const canRetailTab = userCapabilities.includes('action.sales-order.input-so.ikr-tab');
+  const canCorporateTab = userCapabilities.includes('action.sales-order.input-so.corporate-tab') && userCapabilities.includes('action.pelanggan-corporate.add');
+  const canSohoTifTab = userCapabilities.includes('action.sales-order.input-so.soho-bitstream-tab');
+  const canValidate = userCapabilities.includes('action.sales-order.validate');
+  const canSohoTifValidate = userCapabilities.includes('action.sales-order.soho-bitstream.validate');
+  const canSohoTifResendFBLink = userCapabilities.includes('action.sales-order.soho-bitstream.resend-fb-link');
+  const canSohoTifPreviewContract = userCapabilities.includes('action.sales-order.soho-bitstream.preview-contract');
+  const canReject = userCapabilities.includes('action.sales-order.reject');
+  const isMarketingRole = roleNormalized === 'marketing';
+
+  const fetchList = ReactLib.useCallback(async (nextFilters, options = {}) => {
+    const silent = !!options.silent;
+    const keepCurrentView = silent;
+    setState((current) => ({
+      ...current,
+      status: keepCurrentView ? current.status : 'loading',
+      message: keepCurrentView ? current.message : ''
+    }));
+    const query = new URLSearchParams();
+    query.set('page', String(nextFilters.page || 1));
+    query.set('limit', String(nextFilters.limit || 10));
+    if (nextFilters.cabang) query.set('cabang', nextFilters.cabang);
+    if (nextFilters.marketing) query.set('marketing', nextFilters.marketing);
+    if (nextFilters.search) query.set('search', nextFilters.search);
+
+    const response = await fetch(`./api/sales-order/list?${query.toString()}`, {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json' }
+    }).catch(() => null);
+
+    if (!response) {
+      setState((current) => ({ ...current, status: 'error', message: 'Kesalahan koneksi.' }));
+      return;
+    }
+
+    const json = await response.json().catch(() => null);
+    if (response.status === 401) {
+      setState((current) => ({ ...current, status: 'unauthorized', message: json?.message || 'Sesi tidak ditemukan.' }));
+      return;
+    }
+    if (!response.ok || !json || json.success === false) {
+      setState((current) => ({ ...current, status: 'error', message: json?.message || 'Gagal mengambil daftar sales order' }));
+      return;
+    }
+
+    setState({
+      status: 'ready',
+      rows: Array.isArray(json.data) ? json.data : [],
+      totalPage: Number(json.totalPage || 1),
+      totalData: Number(json.totalData || 0),
+      page: Number(json.page || nextFilters.page || 1),
+      limit: Number(json.limit || nextFilters.limit || 10),
+      cabangList: Array.isArray(json.cabangList) ? json.cabangList : [],
+      marketingList: Array.isArray(json.marketingList) ? json.marketingList : [],
+      message: ''
+    });
+  }, []);
+
+  ReactLib.useEffect(() => {
+    try {
+      window.localStorage.setItem('activePage', 'sales-order');
+    } catch (error) {}
+  }, []);
+
+  ReactLib.useEffect(() => {
+    const previous = previousFiltersRef.current;
+    const searchChanged = previous.search !== filters.search;
+    previousFiltersRef.current = filters;
+
+    if (!mountedRef.current) {
+      mountedRef.current = true;
+      fetchList(filters);
+      return undefined;
+    }
+
+    clearTimeout(searchDebounceRef.current);
+    if (searchChanged) {
+      searchDebounceRef.current = setTimeout(() => {
+        fetchList(filters);
+      }, 120);
+    } else {
+      fetchList(filters);
+    }
+    return () => clearTimeout(searchDebounceRef.current);
+  }, [filters, fetchList]);
+
+  ReactLib.useEffect(() => () => {
+    clearTimeout(searchDebounceRef.current);
+  }, []);
+
+  ReactLib.useEffect(() => {
+    const suspended = !!(createModal.open || detailModal.open || rejectModal.open || contractPreview.open);
+    window.__webBaruSuspendRefresh = suspended;
+    return () => {
+      window.__webBaruSuspendRefresh = false;
+    };
+  }, [contractPreview.open, createModal.open, detailModal.open, rejectModal.open]);
+
+  ReactLib.useEffect(() => {
+    if (refreshTick <= 0) return;
+    if (createModal.open || detailModal.open || rejectModal.open || contractPreview.open) return;
+    fetchList(filters, { silent: true });
+  }, [contractPreview.open, createModal.open, detailModal.open, fetchList, filters, refreshTick, rejectModal.open]);
+
+  const notify = ReactLib.useCallback((message, tone = 'success') => {
+    if (typeof window.webBaruToast === 'function') {
+      window.webBaruToast(message, tone);
+      return;
+    }
+    window.alert(String(message || ''));
+  }, []);
+
+  const askConfirm = ReactLib.useCallback(async (title, message, okLabel = 'Ya, Hapus') => {
+    if (typeof window.webBaruConfirm === 'function') {
+      return await window.webBaruConfirm(title, message, okLabel);
+    }
+    return window.confirm(message);
+  }, []);
+
+  const announceDataChanged = ReactLib.useCallback(() => {
+    try {
+      window.dispatchEvent(new CustomEvent('web-baru:data-changed'));
+    } catch (error) {}
+  }, []);
+
+  const fetchDetail = ReactLib.useCallback(async (row) => {
+    if (!canDetail) {
+      notify('Anda tidak memiliki akses detail sales order', 'error');
+      return;
+    }
+    const kind = String(row?.jenis_pelanggan || '').trim() || 'retail';
+    const id = kind === 'soho_tif' ? (row?.id_soho_tif || row?.id_psb || row?.id || '') : (row?.id_psb || row?.id || '');
+    if (!id) {
+      notify('ID sales order tidak valid', 'error');
+      return;
+    }
+    const requestKey = Date.now();
+    detailRequestRef.current = requestKey;
+    const seeded = {
+      __seed: true,
+      id_psb: row?.id_psb || '',
+      id_pelanggan: row?.id_pelanggan || '',
+      nama_pelanggan: row?.nama || row?.nama_pelanggan || '',
+      nama_marketing: row?.marketing || '',
+      tanggal_daftar: row?.tgl_daftar || '',
+      status: row?.status || '',
+      ikr: row?.ikr || '',
+      nama_cabang: row?.area || '',
+      jenis_pelanggan: kind
+    };
+    setDetailModal({
+      open: true,
+      loading: false,
+      technicalLoading: true,
+      data: seeded,
+      message: ''
+    });
+    await new Promise((resolve) => {
+      window.requestAnimationFrame(() => resolve());
+    });
+    if (detailRequestRef.current !== requestKey) return;
+    const detailQuery = new URLSearchParams({
+      id: String(id || ''),
+      jenis_pelanggan: kind
+    });
+    const response = await fetch(`./api/sales-order/detail?${detailQuery.toString()}`, {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json' }
+    }).catch(() => null);
+    if (detailRequestRef.current !== requestKey) return;
+    if (!response) {
+      setDetailModal((current) => current.open ? { ...current, technicalLoading: false, message: 'Kesalahan koneksi.' } : current);
+      return;
+    }
+    const json = await response.json().catch(() => null);
+    if (detailRequestRef.current !== requestKey) return;
+    if (!response.ok || !json || json.success === false) {
+      setDetailModal((current) => current.open ? { ...current, technicalLoading: false, message: json?.message || 'Gagal memuat detail' } : current);
+      return;
+    }
+    setDetailModal((current) => current.open
+      ? {
+          open: true,
+          loading: false,
+          technicalLoading: false,
+          data: { ...(current.data || {}), ...(json.data || {}) },
+          message: ''
+        }
+      : current);
+  }, [canDetail, notify]);
+
+  const closeDetailModal = ReactLib.useCallback(() => {
+    detailRequestRef.current = 0;
+    setDetailModal({ open: false, loading: false, technicalLoading: false, data: null, message: '' });
+  }, []);
+
+  const openContractPreview = ReactLib.useCallback((data) => {
+    if (!canSohoTifPreviewContract) {
+      notify('Anda tidak memiliki akses preview kontrak', 'error');
+      return;
+    }
+    const id = data?.id_soho_tif || data?.id_pelanggan || data?.id_psb || '';
+    const fbSigned = String(data?.fb_status || '').trim() === 'signed' || hasMeaningfulValue(data?.fb_signed_at);
+    if (!id) {
+      notify('ID Soho Bitstream tidak valid', 'error');
+      return;
+    }
+    if (!fbSigned) {
+      notify('Form Berlangganan belum ditandatangani pelanggan.', 'error');
+      return;
+    }
+    const configuredBase = getConfiguredApiBase();
+    const url = `${configuredBase}/sales-order/soho-tif-contract-preview?id_soho_tif=${encodeURIComponent(String(id))}&embed=1`;
+    setContractPreview({
+      open: true,
+      loading: true,
+      url,
+      title: data?.nama_company || data?.nama_pelanggan || ''
+    });
+  }, [canSohoTifPreviewContract, notify]);
+
+  const submitValidate = ReactLib.useCallback(async (row) => {
+    const kind = String(row?.jenis_pelanggan || '').trim() || 'retail';
+    const id = kind === 'soho_tif' ? (row?.id_soho_tif || row?.id_psb || '') : (row?.id_psb || '');
+    if (!id) {
+      notify('ID sales order tidak valid', 'error');
+      return;
+    }
+    const allowed = await askConfirm(
+      'Validasi Sales Order',
+      `Yakin memvalidasi Sales Order pelanggan ${row.nama || row.nama_pelanggan || '-'} agar masuk WO Baru?`,
+      'Ya, Validasi'
+    );
+    if (!allowed) {
+      return;
+    }
+    const response = await fetch('./api/sales-order/validate', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id_psb: String(id), jenis_pelanggan: kind })
+    }).catch(() => null);
+    if (!response) {
+      notify('Kesalahan koneksi.', 'error');
+      return;
+    }
+    const json = await response.json().catch(() => null);
+    if (!response.ok || !json || json.success === false) {
+      notify(json?.message || 'Validasi admin gagal.', 'error');
+      return;
+    }
+    notify(json.message || 'Sales Order berhasil divalidasi.', 'success');
+    fetchList(filters);
+    announceDataChanged();
+  }, [announceDataChanged, askConfirm, fetchList, filters, notify]);
+
+  const submitResendFBLink = ReactLib.useCallback(async (row) => {
+    const id = row?.id_soho_tif || row?.id_psb || '';
+    if (!id) {
+      notify('ID Soho Bitstream tidak valid', 'error');
+      return;
+    }
+    const allowed = await askConfirm(
+      'Re-send Link FB',
+      `Kirim ulang link Form Berlangganan untuk ${row.nama || row.nama_pelanggan || '-'}?`,
+      'Ya, Kirim Ulang'
+    );
+    if (!allowed) {
+      return;
+    }
+    const response = await fetch('./api/sales-order/soho-tif-resend-fb-link', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id_psb: String(id), jenis_pelanggan: 'soho_tif' })
+    }).catch(() => null);
+    if (!response) {
+      notify('Kesalahan koneksi.', 'error');
+      return;
+    }
+    const json = await response.json().catch(() => null);
+    if (!response.ok || !json || json.success === false) {
+      notify(json?.message || 'Gagal mengirim ulang link FB.', 'error');
+      return;
+    }
+    notify(json.message || 'Link Form Berlangganan berhasil dikirim ulang.', 'success');
+    fetchList(filters);
+  }, [askConfirm, fetchList, filters, notify]);
+
+  const openReject = ReactLib.useCallback((row) => {
+    const kind = String(row?.jenis_pelanggan || '').trim() || 'retail';
+    const id = kind === 'soho_tif' ? (row?.id_soho_tif || row?.id_psb || '') : (row?.id_psb || '');
+    setRejectModal({
+      open: true,
+      id: String(id || ''),
+      kind,
+      nama: row.nama || row.nama_pelanggan || '-',
+      alasan: '',
+      submitting: false,
+      message: ''
+    });
+  }, []);
+
+  const submitReject = ReactLib.useCallback(async () => {
+    if (!rejectModal.alasan.trim()) {
+      setRejectModal((current) => ({ ...current, message: 'Alasan batal wajib diisi.' }));
+      notify('Alasan batal wajib diisi.', 'error');
+      return;
+    }
+    setRejectModal((current) => ({ ...current, submitting: true, message: '' }));
+    const response = await fetch('./api/sales-order/reject', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id_psb: String(rejectModal.id || ''),
+        jenis_pelanggan: rejectModal.kind || 'retail',
+        alasan_batal: rejectModal.alasan
+      })
+    }).catch(() => null);
+    if (!response) {
+      setRejectModal((current) => ({ ...current, submitting: false, message: 'Kesalahan koneksi.' }));
+      notify('Kesalahan koneksi.', 'error');
+      return;
+    }
+    const json = await response.json().catch(() => null);
+    if (!response.ok || !json || json.success === false) {
+      const message = json?.message || 'Reject gagal.';
+      setRejectModal((current) => ({ ...current, submitting: false, message }));
+      notify(message, 'error');
+      return;
+    }
+    setRejectModal({ open: false, id: '', kind: 'retail', nama: '', alasan: '', submitting: false, message: '' });
+    notify(json.message || 'Sales Order berhasil direject', 'success');
+    fetchList(filters);
+    announceDataChanged();
+  }, [announceDataChanged, fetchList, filters, notify, rejectModal.alasan, rejectModal.id, rejectModal.kind]);
+
+  const updateRetail = ReactLib.useCallback((name, value) => {
+    setCreateModal((current) => ({
+      ...current,
+      message: '',
+      retail: {
+        ...current.retail,
+        [name]: value
+      }
+    }));
+  }, []);
+
+  const updateCorporate = ReactLib.useCallback((name, value) => {
+    setCreateModal((current) => ({
+      ...current,
+      message: '',
+      options: name === 'cabang'
+        ? {
+            ...current.options,
+            corporateMarketingList: []
+          }
+        : current.options,
+      corporate: {
+        ...current.corporate,
+        [name]: value,
+        ...(name === 'cabang' ? { marketing_id: '' } : {})
+      }
+    }));
+  }, []);
+
+  const updateSohoTif = ReactLib.useCallback((name, value) => {
+    setCreateModal((current) => ({
+      ...current,
+      message: '',
+      options: name === 'cabang'
+        ? {
+            ...current.options,
+            sohoTifMarketingList: [],
+            sohoTifPaketList: []
+          }
+        : current.options,
+      sohoTif: {
+        ...current.sohoTif,
+        [name]: value,
+        ...(name === 'cabang' ? { marketing_id: '', paket: '' } : {})
+      }
+    }));
+  }, []);
+
+  const handleSohoTifNPWPFileChange = ReactLib.useCallback(async (event) => {
+    const file = event.target.files?.[0] || null;
+    setCreateModal((current) => ({
+      ...current,
+      message: '',
+      sohoTif: {
+        ...current.sohoTif,
+        foto_npwp: file,
+        npwpOcrStatus: file ? 'Memproses foto dan membaca nomor NPWP...' : ''
+      }
+    }));
+    if (!file) return;
+
+    try {
+      const npwpValue = await readNPWPFromImage(file);
+      setCreateModal((current) => ({
+        ...current,
+        sohoTif: {
+          ...current.sohoTif,
+          npwp: npwpValue || current.sohoTif.npwp,
+          npwpOcrStatus: npwpValue
+            ? 'Nomor NPWP terbaca otomatis. Silakan koreksi jika belum sesuai.'
+            : 'Nomor NPWP belum terbaca. Silakan isi manual.'
+        }
+      }));
+    } catch (error) {
+      setCreateModal((current) => ({
+        ...current,
+        sohoTif: {
+          ...current.sohoTif,
+          npwpOcrStatus: 'OCR belum bisa membaca foto ini. Silakan isi nomor NPWP manual.'
+        }
+      }));
+    }
+  }, []);
+
+  const refreshCorporateMarketingOptions = ReactLib.useCallback(async (cabangValue) => {
+    if (isMarketingRole) return;
+    const normalizedCabang = String(cabangValue || '').trim();
+    if (!normalizedCabang) {
+      setCreateModal((current) => ({
+        ...current,
+        options: {
+          ...current.options,
+          corporateMarketingList: []
+        },
+        corporate: {
+          ...current.corporate,
+          marketing_id: ''
+        }
+      }));
+      return;
+    }
+
+    const response = await fetch(`./api/sales-order/corporate-marketing-options?cabang=${encodeURIComponent(normalizedCabang)}`, {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json' }
+    }).catch(() => null);
+
+    if (!response) {
+      setCreateModal((current) => ({
+        ...current,
+        message: 'Kesalahan koneksi saat memuat marketing corporate.',
+        options: {
+          ...current.options,
+          corporateMarketingList: []
+        }
+      }));
+      return;
+    }
+
+    const json = await response.json().catch(() => null);
+    if (!response.ok || !json || json.success === false) {
+      setCreateModal((current) => ({
+        ...current,
+        message: json?.message || 'Gagal memuat marketing corporate.',
+        options: {
+          ...current.options,
+          corporateMarketingList: []
+        }
+      }));
+      return;
+    }
+
+    const data = json.data || {};
+    const marketingList = Array.isArray(data.marketingList) ? data.marketingList : [];
+    setCreateModal((current) => ({
+      ...current,
+      options: {
+        ...current.options,
+        corporateMarketingList: marketingList
+      },
+      corporate: {
+        ...current.corporate,
+        marketing_id: marketingList.some((item) => String(item.id || '') === String(current.corporate.marketing_id || ''))
+          ? current.corporate.marketing_id
+          : ''
+      }
+    }));
+  }, [isMarketingRole]);
+
+  const refreshSohoTifOptions = ReactLib.useCallback(async (cabangValue) => {
+    const normalizedCabang = String(cabangValue || '').trim();
+    if (!normalizedCabang) {
+      setCreateModal((current) => ({
+        ...current,
+        options: {
+          ...current.options,
+          sohoTifMarketingList: [],
+          sohoTifPaketList: []
+        },
+        sohoTif: {
+          ...current.sohoTif,
+          marketing_id: '',
+          paket: ''
+        }
+      }));
+      return;
+    }
+    const query = normalizedCabang ? `?cabang=${encodeURIComponent(normalizedCabang)}` : '';
+    const response = await fetch(`./api/sales-order/soho-tif-options${query}`, {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json' }
+    }).catch(() => null);
+
+    if (!response) {
+      setCreateModal((current) => ({ ...current, message: 'Kesalahan koneksi saat memuat opsi Soho Bitstream.' }));
+      return;
+    }
+    const json = await response.json().catch(() => null);
+    if (!response.ok || !json || json.success === false) {
+      setCreateModal((current) => ({ ...current, message: json?.message || 'Gagal memuat opsi Soho Bitstream.' }));
+      return;
+    }
+
+    const data = json.data || {};
+    setCreateModal((current) => ({
+      ...current,
+      options: {
+        ...current.options,
+        sohoTifCabangs: Array.isArray(data.cabangList) ? data.cabangList : current.options.sohoTifCabangs,
+        sohoTifPaketList: Array.isArray(data.paketList) ? data.paketList : []
+      },
+      sohoTif: {
+        ...current.sohoTif,
+        paket: Array.isArray(data.paketList) && data.paketList.some((item) => String(item.id || '') === String(current.sohoTif.paket || ''))
+          ? current.sohoTif.paket
+          : ''
+      }
+    }));
+  }, []);
+
+  const refreshSohoTifMarketingOptions = ReactLib.useCallback(async (cabangValue) => {
+    if (isMarketingRole) return;
+    const normalizedCabang = String(cabangValue || '').trim();
+    if (!normalizedCabang) {
+      setCreateModal((current) => ({
+        ...current,
+        options: {
+          ...current.options,
+          sohoTifMarketingList: []
+        },
+        sohoTif: {
+          ...current.sohoTif,
+          marketing_id: ''
+        }
+      }));
+      return;
+    }
+
+    const response = await fetch(`./api/sales-order/soho-tif-marketing-options?cabang=${encodeURIComponent(normalizedCabang)}`, {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json' }
+    }).catch(() => null);
+
+    if (!response) {
+      setCreateModal((current) => ({ ...current, message: 'Kesalahan koneksi saat memuat marketing Soho Bitstream.' }));
+      return;
+    }
+    const json = await response.json().catch(() => null);
+    if (!response.ok || !json || json.success === false) {
+      setCreateModal((current) => ({ ...current, message: json?.message || 'Gagal memuat marketing Soho Bitstream.' }));
+      return;
+    }
+
+    const data = json.data || {};
+    const marketingList = Array.isArray(data.marketingList) ? data.marketingList : [];
+    setCreateModal((current) => ({
+      ...current,
+      options: {
+        ...current.options,
+        sohoTifMarketingList: marketingList
+      },
+      sohoTif: {
+        ...current.sohoTif,
+        marketing_id: marketingList.some((item) => String(item.id || '') === String(current.sohoTif.marketing_id || ''))
+          ? current.sohoTif.marketing_id
+          : ''
+      }
+    }));
+  }, [isMarketingRole]);
+
+  const fillRetailPackageOptions = ReactLib.useCallback(async (cabangValue) => {
+    const query = cabangValue ? `?cabang=${encodeURIComponent(cabangValue)}` : '';
+    const response = await fetch(`./api/sales-order/form-options${query}`, {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json' }
+    }).catch(() => null);
+    if (!response) return;
+    const json = await response.json().catch(() => null);
+    if (!response.ok || !json || json.success === false) return;
+    const data = json.data || {};
+    setCreateModal((current) => ({
+      ...current,
+      options: {
+        ...current.options,
+        cabangList: Array.isArray(data.cabangList) ? data.cabangList : current.options.cabangList,
+        marketingList: Array.isArray(data.marketingList) ? data.marketingList : current.options.marketingList,
+        paketList: Array.isArray(data.paketList) ? data.paketList : []
+      }
+    }));
+  }, []);
+
+  const refreshNearestOdp = ReactLib.useCallback(async () => {
+    const koordinat = String(createModal.retail.koordinat || '').trim();
+    const cabang = String(createModal.retail.cabang || '').trim();
+    if (!koordinat || !cabang) {
+      setCreateModal((current) => ({
+        ...current,
+        message: 'Koordinat pelanggan dan area wajib diisi sebelum mencari ODP.',
+        retail: { ...current.retail, odpItems: [] }
+      }));
+      return;
+    }
+    setCreateModal((current) => ({ ...current, message: 'Mencari ODP terdekat...' }));
+    const query = new URLSearchParams({ koordinat, cabang });
+    const response = await fetch(`./api/sales-order/odp-nearest?${query.toString()}`, {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json' }
+    }).catch(() => null);
+    if (!response) {
+      setCreateModal((current) => ({ ...current, message: 'Kesalahan koneksi saat mencari ODP.' }));
+      return;
+    }
+    const json = await response.json().catch(() => null);
+    if (!response.ok || !json || json.success === false) {
+      setCreateModal((current) => ({
+        ...current,
+        message: json?.message || 'Gagal mengambil ODP terdekat',
+        retail: { ...current.retail, odpItems: [] }
+      }));
+      return;
+    }
+    const items = Array.isArray(json.data?.data) ? json.data.data : (Array.isArray(json.data) ? json.data : []);
+    const selected = items.find((item) => String(item.id || '') === String(createModal.retail.odp || '')) || null;
+    setCreateModal((current) => ({
+      ...current,
+      message: items.length ? '' : 'Belum ada ODP dalam radius 500 meter.',
+      retail: {
+        ...current.retail,
+        odpItems: items,
+        selectedOdp: selected || (items[0] || null),
+        odp: selected ? String(selected.id || '') : (items[0] ? String(items[0].id || '') : '')
+      }
+    }));
+  }, [createModal.retail.cabang, createModal.retail.koordinat, createModal.retail.odp]);
+
+  const setGpsCoordinate = ReactLib.useCallback(() => {
+    if (!navigator.geolocation) {
+      setCreateModal((current) => ({
+        ...current,
+        retail: {
+          ...current.retail,
+          gpsInfo: 'Browser ini tidak mendukung GPS.',
+          gpsPrecision: ''
+        }
+      }));
+      return;
+    }
+
+    setCreateModal((current) => ({
+      ...current,
+      retail: {
+        ...current.retail,
+        gpsLoading: true,
+        gpsInfo: 'Mengambil koordinat GPS...',
+        gpsPrecision: ''
+      }
+    }));
+
+    navigator.geolocation.getCurrentPosition((position) => {
+      const lat = Number(position.coords.latitude || 0).toFixed(7);
+      const lng = Number(position.coords.longitude || 0).toFixed(7);
+      const accuracy = Number(position.coords.accuracy || 0).toFixed(2);
+      setCreateModal((current) => ({
+        ...current,
+        message: '',
+        retail: {
+          ...current.retail,
+          gpsLoading: false,
+          koordinat: `${lat}, ${lng}`,
+          gpsInfo: 'GPS aktif. Perkiraan akurasi sudah diperbarui.',
+          gpsPrecision: `Akurasi saat ini ${accuracy} meter.`
+        }
+      }));
+    }, () => {
+      setCreateModal((current) => ({
+        ...current,
+        retail: {
+          ...current.retail,
+          gpsLoading: false,
+          gpsInfo: 'Lokasi tidak bisa diambil dari browser.',
+          gpsPrecision: ''
+        }
+      }));
+    }, {
+      enableHighAccuracy: true,
+      timeout: 10000,
+      maximumAge: 0
+    });
+  }, []);
+
+  const openCreateModal = ReactLib.useCallback(async () => {
+    if (!canInputSo) {
+      notify('Anda tidak memiliki akses input SO', 'error');
+      return;
+    }
+    if (!canRetailTab && !canCorporateTab && !canSohoTifTab) {
+      notify('Anda tidak memiliki akses ke tab Input SO yang tersedia', 'error');
+      return;
+    }
+    const firstActiveTab = canRetailTab ? 'ikr' : (canCorporateTab ? 'corporate' : 'soho_tif');
+
+    setCreateModal({
+      ...emptyCreateState(),
+      open: true,
+      loading: false,
+      retailEnabled: canRetailTab,
+      corporateEnabled: canCorporateTab,
+      sohoTifEnabled: canSohoTifTab,
+      activeTab: firstActiveTab
+    });
+
+    const corporateResult = canCorporateTab
+      ? fetch('./api/sales-order/corporate-options', { method: 'GET', credentials: 'same-origin', headers: { Accept: 'application/json' } })
+          .then((response) => response.json().catch(() => null).then((json) => ({ ok: response.ok, json })))
+          .catch(() => ({ ok: false, json: null }))
+      : null;
+    const sohoTifResult = canSohoTifTab
+      ? fetch('./api/sales-order/soho-tif-options', { method: 'GET', credentials: 'same-origin', headers: { Accept: 'application/json' } })
+          .then((response) => response.json().catch(() => null).then((json) => ({ ok: response.ok, json })))
+          .catch(() => ({ ok: false, json: null }))
+      : null;
+
+    const [result, sohoResult] = await Promise.all([
+      corporateResult ? corporateResult : Promise.resolve(null),
+      sohoTifResult ? sohoTifResult : Promise.resolve(null)
+    ]);
+    const next = emptyCreateState();
+    next.open = true;
+    next.loading = false;
+    next.retailEnabled = canRetailTab;
+    next.corporateEnabled = canCorporateTab;
+    next.sohoTifEnabled = canSohoTifTab;
+    next.activeTab = firstActiveTab;
+
+    if (isMarketingRole) {
+      next.retail.marketing = currentUserId;
+      next.sohoTif.marketing_id = currentUserId;
+    }
+    if (canCorporateTab && result?.ok && result?.json?.success) {
+      const data = result.json.data || {};
+      next.options.profiles = Array.isArray(data.profiles) ? data.profiles : [];
+      next.options.corporateCabangs = Array.isArray(data.cabangs) ? data.cabangs
+        : (Array.isArray(data.cabangList) ? data.cabangList : []);
+      next.options.corporateMarketingList = [];
+      if (isMarketingRole) {
+        next.corporate.marketing_id = currentUserId;
+      }
+    }
+    if (canSohoTifTab && sohoResult?.ok && sohoResult?.json?.success) {
+      const data = sohoResult.json.data || {};
+      next.options.sohoTifCabangs = Array.isArray(data.cabangList) ? data.cabangList : [];
+      next.options.sohoTifMarketingList = Array.isArray(data.marketingList) ? data.marketingList : [];
+      next.options.sohoTifPaketList = Array.isArray(data.paketList) ? data.paketList : [];
+    }
+    const corporateLoaded = canCorporateTab ? !!(result?.ok && result?.json?.success) : false;
+    if (next.activeTab === 'corporate' && !corporateLoaded) {
+      next.message = result?.json?.message || 'Opsi form pelanggan corporate gagal dimuat.';
+    }
+    const sohoLoaded = canSohoTifTab ? !!(sohoResult?.ok && sohoResult?.json?.success) : false;
+    if (next.activeTab === 'soho_tif' && !sohoLoaded) {
+      next.message = sohoResult?.json?.message || 'Opsi form Soho Bitstream gagal dimuat.';
+    }
+    setCreateModal(next);
+  }, [canCorporateTab, canInputSo, canRetailTab, canSohoTifTab, currentUserId, isMarketingRole, notify]);
+
+  ReactLib.useEffect(() => {
+    if (!createModal.open || createModal.activeTab !== 'corporate' || isMarketingRole) return;
+    refreshCorporateMarketingOptions(createModal.corporate.cabang);
+  }, [createModal.open, createModal.activeTab, createModal.corporate.cabang, isMarketingRole, refreshCorporateMarketingOptions]);
+
+  ReactLib.useEffect(() => {
+    if (!createModal.open || createModal.activeTab !== 'soho_tif') return;
+    refreshSohoTifOptions(createModal.sohoTif.cabang);
+  }, [createModal.open, createModal.activeTab, createModal.sohoTif.cabang, refreshSohoTifOptions]);
+
+  ReactLib.useEffect(() => {
+    if (!createModal.open || createModal.activeTab !== 'soho_tif' || isMarketingRole) return;
+    refreshSohoTifMarketingOptions(createModal.sohoTif.cabang);
+  }, [createModal.open, createModal.activeTab, createModal.sohoTif.cabang, isMarketingRole, refreshSohoTifMarketingOptions]);
+
+  const submitRetail = ReactLib.useCallback(async () => {
+    const form = createModal.retail;
+    if (!form.koordinat || !form.cabang || !form.odp || !form.nama_pelanggan || !form.alamat || !form.no_telp || !form.paket) {
+      setCreateModal((current) => ({ ...current, message: 'Data Sales Order retail belum lengkap.' }));
+      return;
+    }
+    if (!isMarketingRole && !form.marketing) {
+      setCreateModal((current) => ({ ...current, message: 'Marketing / Account Manager wajib dipilih.' }));
+      return;
+    }
+    if (!form.foto_ktp || !form.foto_bangunan) {
+      setCreateModal((current) => ({ ...current, message: 'Foto KTP dan foto bangunan wajib diupload.' }));
+      return;
+    }
+
+    const payload = new FormData();
+    payload.append('koordinat', form.koordinat);
+    payload.append('cabang', form.cabang);
+    payload.append('odp', form.odp);
+    payload.append('marketing', isMarketingRole ? currentUserId : form.marketing);
+    payload.append('paket', form.paket);
+    payload.append('nama_pelanggan', form.nama_pelanggan);
+    payload.append('alamat', form.alamat);
+    payload.append('no_telp', form.no_telp);
+    payload.append('email', form.email || '');
+    payload.append('foto_ktp', form.foto_ktp);
+    payload.append('foto_bangunan', form.foto_bangunan);
+
+    setCreateModal((current) => ({ ...current, retailSubmitting: true, message: '' }));
+    const response = await fetch('./api/sales-order/create', {
+      method: 'POST',
+      credentials: 'same-origin',
+      body: payload
+    }).catch(() => null);
+    if (!response) {
+      setCreateModal((current) => ({ ...current, retailSubmitting: false, message: 'Kesalahan koneksi saat menyimpan data SO.' }));
+      return;
+    }
+    const json = await response.json().catch(() => null);
+    if (!response.ok || !json || json.success === false) {
+      setCreateModal((current) => ({ ...current, retailSubmitting: false, message: json?.message || 'Gagal menyimpan data SO.' }));
+      return;
+    }
+    setCreateModal(emptyCreateState());
+    notify(json.message || 'Data SO berhasil disimpan', 'success');
+    fetchList(filters);
+    announceDataChanged();
+  }, [announceDataChanged, createModal.retail, currentUserId, fetchList, filters, isMarketingRole, notify]);
+
+  const submitCorporate = ReactLib.useCallback(async () => {
+    const form = createModal.corporate;
+    if (!form.cabang || !form.nama_pelanggan || !form.alamat || !form.no_telp || !form.bandwith || !form.harga) {
+      setCreateModal((current) => ({ ...current, message: 'Form pelanggan corporate belum lengkap.' }));
+      return;
+    }
+    if (!isMarketingRole && !form.marketing_id) {
+      setCreateModal((current) => ({ ...current, message: 'Marketing / Account Manager wajib dipilih.' }));
+      return;
+    }
+
+    const payload = new FormData();
+    payload.append('cabang', form.cabang);
+    payload.append('marketing_id', isMarketingRole ? currentUserId : form.marketing_id);
+    payload.append('nama_pelanggan', form.nama_pelanggan);
+    payload.append('no_telp', form.no_telp);
+    payload.append('alamat', form.alamat);
+    payload.append('bandwith', form.bandwith);
+    payload.append('harga', form.harga);
+    payload.append('jatuh_tempo', form.jatuh_tempo);
+    payload.append('status_berlangganan', form.status_berlangganan);
+
+    setCreateModal((current) => ({ ...current, corporateSubmitting: true, message: '' }));
+    const response = await fetch('./api/sales-order/corporate-create', {
+      method: 'POST',
+      credentials: 'same-origin',
+      body: payload
+    }).catch(() => null);
+    if (!response) {
+      setCreateModal((current) => ({ ...current, corporateSubmitting: false, message: 'Kesalahan koneksi saat menyimpan pelanggan corporate.' }));
+      return;
+    }
+    const json = await response.json().catch(() => null);
+    if (!response.ok || !json || json.success === false) {
+      setCreateModal((current) => ({ ...current, corporateSubmitting: false, message: json?.message || 'Gagal menyimpan pelanggan corporate.' }));
+      return;
+    }
+    setCreateModal(emptyCreateState());
+    notify(json.message || 'Pelanggan corporate berhasil disimpan', 'success');
+    announceDataChanged();
+  }, [announceDataChanged, createModal.corporate, currentUserId, isMarketingRole, notify]);
+
+  const submitSohoTif = ReactLib.useCallback(async () => {
+    const form = createModal.sohoTif;
+    if (!form.cabang || !form.nama_company || !form.npwp || !form.pic || !form.alamat || !form.no_telp || !form.email || !form.paket || !form.koordinat) {
+      setCreateModal((current) => ({ ...current, message: 'Form Soho Bitstream belum lengkap.' }));
+      return;
+    }
+    if (!isMarketingRole && !form.marketing_id) {
+      setCreateModal((current) => ({ ...current, message: 'Marketing / Account Manager wajib dipilih.' }));
+      return;
+    }
+    if (!form.foto_ktp || !form.foto_npwp || !form.foto_bangunan) {
+      setCreateModal((current) => ({ ...current, message: 'Foto KTP PIC, Foto NPWP Company, dan foto bangunan wajib diupload.' }));
+      return;
+    }
+
+    const payload = new FormData();
+    payload.append('cabang', form.cabang);
+    payload.append('marketing_id', isMarketingRole ? currentUserId : form.marketing_id);
+    payload.append('paket', form.paket);
+    payload.append('nama_company', form.nama_company);
+    payload.append('npwp', onlyDigits(form.npwp));
+    payload.append('pic', form.pic);
+    payload.append('alamat', form.alamat);
+    payload.append('no_telp', form.no_telp);
+    payload.append('no_wa_alternatif', form.no_wa_alternatif || '');
+    payload.append('email', form.email || '');
+    payload.append('koordinat', form.koordinat);
+    payload.append('foto_ktp', form.foto_ktp);
+    payload.append('foto_bangunan', form.foto_bangunan);
+    if (form.foto_npwp) {
+      payload.append('foto_npwp', form.foto_npwp);
+    }
+
+    setCreateModal((current) => ({ ...current, sohoTifSubmitting: true, message: '' }));
+    const response = await fetch('./api/sales-order/soho-tif-create', {
+      method: 'POST',
+      credentials: 'same-origin',
+      body: payload
+    }).catch(() => null);
+    if (!response) {
+      setCreateModal((current) => ({ ...current, sohoTifSubmitting: false, message: 'Kesalahan koneksi saat menyimpan Soho Bitstream.' }));
+      return;
+    }
+    const json = await response.json().catch(() => null);
+    if (!response.ok || !json || json.success === false) {
+      setCreateModal((current) => ({ ...current, sohoTifSubmitting: false, message: json?.message || 'Gagal menyimpan Soho Bitstream.' }));
+      return;
+    }
+    setCreateModal(emptyCreateState());
+    notify(json.message || 'Data SO Soho Bitstream berhasil disimpan', 'success');
+    fetchList(filters);
+    announceDataChanged();
+  }, [announceDataChanged, createModal.sohoTif, currentUserId, fetchList, filters, isMarketingRole, notify]);
+
+  const filteredOdpItems = ReactLib.useMemo(() => {
+    const keyword = String(createModal.retail.odpSearch || '').trim().toLowerCase();
+    const items = Array.isArray(createModal.retail.odpItems) ? createModal.retail.odpItems : [];
+    if (!keyword) return items;
+    return items.filter((item) => {
+      const haystack = `${item.nomor_odp || ''} ${item.nama_odp || ''} ${item.nama_cabang || ''}`.toLowerCase();
+      return haystack.includes(keyword);
+    });
+  }, [createModal.retail.odpItems, createModal.retail.odpSearch]);
+
+  const rows = ReactLib.useMemo(() => {
+    return (state.rows || []).map((row, index) => {
+      const nomor = ((state.page - 1) * state.limit) + index + 1;
+      const statusPsb = String(row.status_psb || '');
+      const jenisPelanggan = String(row.jenis_pelanggan || '').trim();
+      const isSohoTif = jenisPelanggan === 'soho_tif';
+      const fbStatus = String(row.fb_status || '').trim();
+      const fbSigned = fbStatus === 'signed' || hasMeaningfulValue(row.fb_signed_at);
+      const actionButtons = [];
+
+        if (statusPsb === '3') {
+          if (isSohoTif && !fbSigned && canSohoTifResendFBLink) {
+            actionButtons.push(actionButton('send', 'sales-icon-btn sales-icon-btn-edit', 'Re-send Link FB', () => submitResendFBLink(row), 'resend-fb'));
+          }
+          if ((!isSohoTif && canValidate) || (isSohoTif && fbSigned && canSohoTifValidate)) {
+            actionButtons.push(actionButton('approve', 'sales-icon-btn sales-icon-btn-approve', 'Validasi Admin', () => submitValidate(row), 'validate'));
+          }
+        }
+        if (statusPsb === '3' && canReject) {
+          actionButtons.push(actionButton('reject', 'sales-icon-btn sales-icon-btn-reject', 'Reject', () => openReject(row), 'reject'));
+        }
+      if (canDetail) {
+        actionButtons.push(actionButton('detail', 'sales-icon-btn sales-icon-btn-view', 'Detail', () => fetchDetail(row), 'detail'));
+      }
+
+      return h('tr', { key: row.row_key || `${row.jenis_pelanggan || 'retail'}:${row.id_soho_tif || row.id_psb || row.id_pelanggan || index}` }, [
+        h('td', { key: 'no' }, String(nomor)),
+        h('td', { key: 'area' }, row.area || '-'),
+        h('td', { key: 'id' }, row.id_pelanggan || '-'),
+        h('td', { key: 'nama' }, row.nama || row.nama_pelanggan || '-'),
+        h('td', { key: 'tgl' }, row.tgl_daftar || '-'),
+        h('td', { key: 'marketing' }, row.marketing || '-'),
+        h('td', { key: 'status' }, renderBadgeHtml(row.status || '-', 'default')),
+        h('td', { key: 'ikr' }, renderBadgeHtml(row.ikr || '-', 'warning')),
+        h('td', { key: 'action' }, h('div', { className: 'sales-actions' }, actionButtons))
+      ]);
+    });
+  }, [canDetail, canReject, canSohoTifResendFBLink, canSohoTifValidate, canValidate, fetchDetail, openReject, state.limit, state.page, state.rows, submitResendFBLink, submitValidate]);
+
+  const detailContent = detailModal.loading
+    ? h('div', { className: 'loading-state' }, [
+        h('div', { className: 'loading-spinner', key: 'spinner' }),
+        h('div', { className: 'loading-copy', key: 'copy' }, [
+          h('strong', { key: 'title' }, 'Loading'),
+          h('span', { key: 'sub' }, 'Memuat detail sales order.')
+        ])
+      ])
+    : detailModal.message && !detailModal.data
+      ? h('div', { className: 'error-state' }, [h('h3', { key: 'title' }, 'Detail tidak tersedia'), h('p', { key: 'message' }, detailModal.message)])
+      : (() => {
+          const d = detailModal.data || {};
+          const isSohoTifDetail = String(d.jenis_pelanggan || '') === 'soho_tif';
+          const images = [
+            { label: 'Foto KTP PIC', url: d.foto_ktp || d.ktp || '' },
+            { label: 'Foto NPWP Company', url: d.foto_npwp || '' },
+            { label: 'Foto Bangunan', url: d.foto_bangunan || d.foto_rumah || '' }
+          ].filter((item) => resolveStoredFileUrl(item.url));
+          const koordinatValue = String(d.koordinat || '').trim();
+          const koordinatNode = koordinatValue
+            ? h('a', { href: `https://www.google.com/maps?q=${encodeURIComponent(koordinatValue)}`, target: '_blank', rel: 'noreferrer', className: 'link-button', key: 'maps' }, 'Buka Koordinat')
+            : '-';
+          const detailName = isSohoTifDetail ? (d.nama_company || d.nama_pelanggan || '-') : (d.nama_pelanggan || '-');
+          const detailId = isSohoTifDetail ? (d.id_pelanggan || d.id_soho_tif || d.id_psb || '-') : (d.id_pelanggan || '-');
+          const cabangCode = String(d.cabang || '').trim();
+          const cabangOptions = [
+            ...(Array.isArray(state.cabangList) ? state.cabangList : []),
+            ...(Array.isArray(createModal.options?.sohoTifCabangs) ? createModal.options.sohoTifCabangs : [])
+          ];
+          const cabangMatch = cabangCode
+            ? cabangOptions.find((item) => String(item?.id || item?.id_cabang || '').trim() === cabangCode)
+            : null;
+          const displayCabang = String(d.nama_cabang || '').trim() && String(d.nama_cabang || '').trim() !== cabangCode
+            ? d.nama_cabang
+            : (cabangMatch?.nama || cabangMatch?.nama_cabang || d.nama_cabang || d.cabang || '-');
+          const sohoCompanyName = d.nama_company || d.nama || d.nama_pelanggan || '-';
+          const sohoMarketingName = d.nama_marketing || d.marketing_nama || d.marketing || '-';
+          const sohoPackageName = d.nama_paket || d.paket_nama || d.paket || '-';
+          const sohoIdOrderTIF = d.id_order_tif || d.id_order || '-';
+          const sohoDomainTIF = d.domain_tif || d.domain || '-';
+          const sohoUsernameTIF = d.username_tif || d.username || '-';
+          const sohoPasswordTIF = d.password_tif || d.password || '-';
+          const sohoSvlanTIF = d.svlan_tif || d.svlan || '-';
+          const sohoCvlanTIF = d.cvlan_tif || d.cvlan || '-';
+          const sohoOltTIF = d.olt_tif || d.olt || '-';
+          const sohoSnOntTIF = d.sn_ont_tif || d.sn_ont || d.sn_onu || '-';
+          const sohoFBSigned = String(d.fb_status || '').trim() === 'signed' || hasMeaningfulValue(d.fb_signed_at);
+          const detailGridNodes = isSohoTifDetail
+            ? [
+                h('div', { className: 'sales-detail-grid', key: 'grid' }, [
+                  h('div', { className: 'sales-column-stack', key: 'left' }, [
+                    h('div', { className: 'sales-section-mini-title sales-section-danger', key: 'title' }, 'Data Company'),
+                    LegacyRingStat('Nama Company', sohoCompanyName),
+                    LegacyRingStat('NPWP', d.npwp || '-'),
+                    LegacyRingStat('ID Pelanggan', d.id_pelanggan || '-'),
+                    LegacyRingStat('ID SOHO TIF', d.id_soho_tif || d.id_psb || '-'),
+                    LegacyRingStat('Cabang', displayCabang),
+                    LegacyRingStat('Alamat', d.alamat || '-'),
+                    LegacyRingStat('Koordinat', koordinatNode),
+                    LegacyRingStat('Tanggal Daftar', d.tgl_daftar || d.tanggal_daftar || '-'),
+                    LegacyRingStat('Status PSB', d.status_psb || '-'),
+                    LegacyRingStat('Status Berlangganan', d.status_berlangganan_raw || '-')
+                  ]),
+                  h('div', { className: 'sales-column-stack', key: 'right' }, [
+                    h('div', { className: 'sales-section-mini-title sales-section-primary', key: 'title' }, 'Kontak & Layanan'),
+                    LegacyRingStat('PIC', d.pic || '-'),
+                    LegacyRingStat('Email', d.email || '-'),
+                    LegacyRingStat('Telp/WA', d.no_telp || '-'),
+                    LegacyRingStat('WA Alternatif', d.no_wa_alternatif || '-'),
+                    LegacyRingStat('Paket', sohoPackageName),
+                    LegacyRingStat('Marketing', sohoMarketingName),
+                    LegacyRingStat('Status FB', d.fb_status || '-'),
+                    LegacyRingStat('Link Terakhir Dikirim', d.fb_link_sent_at || '-'),
+                    LegacyRingStat('Tanggal Signed', d.fb_signed_at || '-'),
+                    LegacyRingStat('Nomor Kontrak', d.nomor_kontrak || '-'),
+                    LegacyRingStat('Nomor PO', d.nomor_po || '-')
+                  ])
+                ]),
+                h('div', { className: 'sales-detail-grid', key: 'soho-technical-grid' }, [
+                  h('div', { className: 'sales-column-stack', key: 'tif-left' }, [
+                    h('div', { className: 'sales-section-mini-title sales-section-primary', key: 'title' }, 'Data TIF'),
+                    LegacyRingStat('ID Order TIF', sohoIdOrderTIF),
+                    LegacyRingStat('Domain TIF', sohoDomainTIF),
+                    LegacyRingStat('Username TIF', sohoUsernameTIF),
+                    LegacyRingStat('Password TIF', sohoPasswordTIF),
+                    LegacyRingStat('SVLAN TIF', sohoSvlanTIF),
+                    LegacyRingStat('CVLAN TIF', sohoCvlanTIF)
+                  ]),
+                  h('div', { className: 'sales-column-stack', key: 'tif-right' }, [
+                    h('div', { className: 'sales-section-mini-title sales-section-success', key: 'title' }, 'Aktivasi & Billing'),
+                    LegacyRingStat('OLT TIF', sohoOltTIF),
+                    LegacyRingStat('SN ONT TIF', sohoSnOntTIF),
+                    LegacyRingStat('Tanggal Aktif', d.tgl_aktif || '-'),
+                    LegacyRingStat('Jatuh Tempo', d.jatuh_tempo || '-'),
+                    LegacyRingStat('Tanggal Berhenti', d.tgl_berhenti || '-')
+                  ])
+                ])
+              ]
+            : [
+                h('div', { className: 'sales-detail-grid', key: 'grid' }, [
+                  h('div', { className: 'sales-column-stack', key: 'left' }, [
+                    h('div', { className: 'sales-section-mini-title sales-section-danger', key: 'title' }, 'Informasi Pelanggan'),
+                    LegacyRingStat('Cabang', d.nama_cabang || d.cabang || '-'),
+                    LegacyRingStat('Alamat', d.alamat || '-'),
+                    LegacyRingStat('Koordinat', koordinatNode),
+                    LegacyRingStat('Tanggal Daftar', d.tanggal_daftar || d.tgl_daftar || '-'),
+                    LegacyRingStat('Email', d.email || '-'),
+                    LegacyRingStat('Telp/WA', d.no_telp || '-'),
+                    LegacyRingStat('Paket', d.nama_paket || '-'),
+                    LegacyRingStat('Marketing', d.nama_marketing || '-'),
+                    LegacyRingStat('Teknisi', d.nama_teknisi || d.teknisi_nama || '-')
+                  ]),
+                  h('div', { className: 'sales-column-stack', key: 'right' }, [
+                    h('div', { className: 'sales-section-mini-title sales-section-primary', key: 'title' }, 'Data Teknis'),
+                    LegacyRingStat('OLT', d.nama_olt || '-'),
+                    LegacyRingStat('ODC', d.nomor_odc || d.nama_odc || '-'),
+                    LegacyRingStat('ODP', ((d.nomor_odp || '') && (d.nama_odp || '')) ? `${d.nomor_odp} - ${d.nama_odp}` : (d.nomor_odp || d.nama_odp || '-')),
+                    LegacyRingStat('SN ONU', d.sn_onu || '-'),
+                    LegacyRingStat('User PPPoE', d.pppoe || '-'),
+                    LegacyRingStat('Password PPPoE', d.secret || '-')
+                  ])
+                ])
+              ];
+          return h('div', { className: 'detail-text-lg' }, [
+            detailModal.technicalLoading ? h('div', { className: 'sales-helper-text', style: { marginBottom: '10px' }, key: 'tech-loading' }, 'Memuat data teknis...') : null,
+            h('div', { className: 'sales-legacy-header', key: 'hero' }, [
+              h('div', { className: 'sales-legacy-avatar', key: 'avatar' }, String(detailId).slice(-2) || 'IK'),
+              h('div', { key: 'copy' }, [
+                h('div', { className: 'sales-legacy-name', key: 'name' }, detailName),
+                h('div', { className: 'sales-legacy-id', key: 'id' }, `ID Pelanggan: ${detailId}`)
+              ])
+            ]),
+            ...detailGridNodes,
+            String(d.alasan_batal || '').trim() !== '' ? h('div', { className: 'sales-detail-item', key: 'reject' }, [
+              h('div', { className: 'sales-detail-value sales-danger-copy', key: 'value' }, d.alasan_batal || '-'),
+              h('div', { className: 'sales-detail-label', key: 'label' }, 'Alasan Reject')
+            ]) : null,
+            (images.length || detailModal.technicalLoading) ? h('div', { className: 'sales-doc-block', key: 'docs' }, [
+              h('div', { className: 'sales-doc-head', key: 'head' }, [
+                h('div', { className: 'sales-section-mini-title sales-section-success', key: 'title' }, 'Dokumen Registrasi Awal'),
+                h('div', { className: 'sales-helper-text', key: 'sub' }, 'Foto KTP dan foto bangunan pelanggan dari proses input registrasi awal.')
+              ]),
+              images.length
+                ? h('div', { className: 'sales-detail-grid', key: 'grid' }, images.map((item, index) => h(LegacyPhotoCard, {
+                  label: item.label,
+                  path: item.url,
+                  onPreview: () => setImagePreview({ open: true, images: images.map((img) => ({ label: img.label, url: resolveStoredFileUrl(img.url) })).filter((img) => img.url), index }),
+                  imageIndex: index,
+                  key: `${item.label}-${index}`
+                })))
+                : h('div', { className: 'sales-photo-grid sales-photo-grid-3', key: 'skeleton-grid' }, [
+                  h('div', { className: 'sales-photo-skeleton', key: 's1' }),
+                  h('div', { className: 'sales-photo-skeleton', key: 's2' }),
+                  h('div', { className: 'sales-photo-skeleton', key: 's3' })
+                ])
+            ]) : null,
+            h('div', { className: 'sales-modal-actions', key: 'footer' }, [
+              isSohoTifDetail && sohoFBSigned && canSohoTifPreviewContract ? h('button', {
+                className: 'link-button primary',
+                type: 'button',
+                onClick: () => openContractPreview(d),
+                key: 'contract-preview'
+              }, 'Preview Kontrak') : null,
+              h('button', { className: 'link-button', type: 'button', onClick: closeDetailModal, key: 'close' }, 'Tutup')
+            ])
+          ]);
+        })();
+
+  const enabledEntryTabCount = [createModal.retailEnabled, createModal.corporateEnabled, createModal.sohoTifEnabled].filter(Boolean).length;
+
+  const createContent = createModal.loading
+    ? h('div', { className: 'loading-state' }, [
+        h('div', { className: 'loading-spinner', key: 'spinner' }),
+        h('div', { className: 'loading-copy', key: 'copy' }, [
+          h('strong', { key: 'title' }, 'Loading'),
+          h('span', { key: 'sub' }, 'Memuat form sales order.')
+        ])
+      ])
+    : [
+        h('div', { className: 'sales-order-entry-tabs', key: 'tabs', style: { display: enabledEntryTabCount > 1 ? 'flex' : 'none' } }, [
+          createModal.retailEnabled ? h('button', { type: 'button', className: createModal.activeTab === 'ikr' ? 'sales-entry-tab active' : 'sales-entry-tab', onClick: () => setCreateModal((current) => ({ ...current, activeTab: 'ikr', step: 1 })), key: 'ikr' }, 'Retail') : null,
+          createModal.corporateEnabled ? h('button', { type: 'button', className: createModal.activeTab === 'corporate' ? 'sales-entry-tab active' : 'sales-entry-tab', onClick: () => setCreateModal((current) => ({ ...current, activeTab: 'corporate' })), key: 'corporate' }, 'Dedicated/Soho') : null,
+          createModal.sohoTifEnabled ? h('button', { type: 'button', className: createModal.activeTab === 'soho_tif' ? 'sales-entry-tab active' : 'sales-entry-tab', onClick: () => setCreateModal((current) => ({ ...current, activeTab: 'soho_tif' })), key: 'soho_tif' }, 'Soho Bitstream') : null
+        ]),
+        createModal.activeTab === 'ikr'
+          ? h(LegacyRetailSalesOrder, {
+              visible: createModal.open && createModal.activeTab === 'ikr',
+              currentUserId,
+              isMarketingRole,
+              onClose: () => setCreateModal(emptyCreateState()),
+              onSuccess: (message) => {
+                setCreateModal(emptyCreateState());
+                notify(message || 'Data SO berhasil disimpan', 'success');
+                fetchList(filters);
+                announceDataChanged();
+              },
+              key: 'ikr-panel'
+            })
+          : createModal.activeTab === 'corporate'
+            ? h(ReactLib.Fragment, { key: 'corporate-panel' }, [
+              h('div', { className: 'sales-form-grid', key: 'grid' }, [
+                h('div', { className: 'field-group', key: 'cabang' }, [h('label', { className: 'field-label', key: 'label' }, 'Cabang *'), h('select', { className: 'field-input', value: createModal.corporate.cabang, onChange: (event) => updateCorporate('cabang', event.target.value), key: 'select' }, [h('option', { value: '', key: 'empty' }, 'Pilih cabang'), ...createModal.options.corporateCabangs.map((item) => h('option', { value: item.id || '', key: item.id || item.nama }, item.nama || '-'))])]),
+                h('div', { className: 'field-group', key: 'marketing' }, [h('label', { className: 'field-label', key: 'label' }, 'Marketing'), isMarketingRole ? h('input', { className: 'field-input', readOnly: true, value: currentUserName, key: 'readonly' }) : h('select', { className: 'field-input', value: createModal.corporate.marketing_id, onChange: (event) => updateCorporate('marketing_id', event.target.value), key: 'select' }, [h('option', { value: '', key: 'empty' }, 'Pilih cabang dulu'), ...createModal.options.corporateMarketingList.map((item) => h('option', { value: String(item.id || ''), key: item.id || item.nama_user }, item.nama_user || '-'))])]),
+                h('div', { className: 'field-group', key: 'nama' }, [h('label', { className: 'field-label', key: 'label' }, 'Nama Pelanggan *'), h('input', { className: 'field-input', value: createModal.corporate.nama_pelanggan, onChange: (event) => updateCorporate('nama_pelanggan', event.target.value), key: 'input' })]),
+                h('div', { className: 'field-group', key: 'wa' }, [h('label', { className: 'field-label', key: 'label' }, 'No WhatsApp *'), h('input', { className: 'field-input', value: createModal.corporate.no_telp, onChange: (event) => updateCorporate('no_telp', event.target.value), key: 'input' })]),
+                h('div', { className: 'field-group sales-form-grid-full', key: 'alamat' }, [h('label', { className: 'field-label', key: 'label' }, 'Alamat *'), h('textarea', { className: 'field-input field-textarea', value: createModal.corporate.alamat, onChange: (event) => updateCorporate('alamat', event.target.value), key: 'textarea' })]),
+                h('div', { className: 'field-group', key: 'bandwith' }, [h('label', { className: 'field-label', key: 'label' }, 'Bandwidth (Mbps) *'), h('input', { className: 'field-input', type: 'number', min: '1', value: createModal.corporate.bandwith, onChange: (event) => updateCorporate('bandwith', event.target.value), key: 'input' })]),
+                h('div', { className: 'field-group', key: 'harga' }, [h('label', { className: 'field-label', key: 'label' }, 'Harga Bulanan *'), h('input', { className: 'field-input', value: createModal.corporate.harga, onChange: (event) => updateCorporate('harga', event.target.value), placeholder: 'contoh: 1500000', key: 'input' })]),
+                h('div', { className: 'field-group', key: 'jatuh_tempo' }, [h('label', { className: 'field-label', key: 'label' }, 'Jatuh Tempo *'), h('input', { className: 'field-input', type: 'number', min: '1', max: '31', value: createModal.corporate.jatuh_tempo, onChange: (event) => updateCorporate('jatuh_tempo', event.target.value), key: 'input' })]),
+                h('div', { className: 'field-group', key: 'status' }, [h('label', { className: 'field-label', key: 'label' }, 'Status Berlangganan *'), h('input', { className: 'field-input', value: 'Pending Proses', readOnly: true, key: 'input' })])
+              ]),
+              createModal.message ? h('div', { className: 'sales-form-message error', key: 'message' }, createModal.message) : null,
+              h('div', { className: 'sales-modal-actions', key: 'footer' }, [h('button', { className: 'link-button', type: 'button', onClick: () => setCreateModal(emptyCreateState()), key: 'cancel' }, 'Batal'), h('button', { className: 'link-button primary', type: 'button', disabled: createModal.corporateSubmitting, onClick: submitCorporate, key: 'submit' }, createModal.corporateSubmitting ? 'Menyimpan...' : 'Simpan')])
+            ])
+            : h(ReactLib.Fragment, { key: 'soho-tif-panel' }, [
+              h('div', { className: 'sales-form-grid', key: 'grid' }, [
+                h('div', { className: 'field-group', key: 'cabang' }, [h('label', { className: 'field-label', key: 'label' }, 'Cabang *'), h('select', { className: 'field-input', value: createModal.sohoTif.cabang, onChange: (event) => updateSohoTif('cabang', event.target.value), key: 'select' }, [h('option', { value: '', key: 'empty' }, 'Pilih cabang'), ...createModal.options.sohoTifCabangs.map((item) => h('option', { value: item.id || '', key: item.id || item.nama }, item.nama || '-'))])]),
+                h('div', { className: 'field-group', key: 'marketing' }, [h('label', { className: 'field-label', key: 'label' }, 'Marketing'), isMarketingRole ? h('input', { className: 'field-input', readOnly: true, value: currentUserName, key: 'readonly' }) : h('select', { className: 'field-input', value: createModal.sohoTif.marketing_id, onChange: (event) => updateSohoTif('marketing_id', event.target.value), key: 'select' }, [h('option', { value: '', key: 'empty' }, createModal.sohoTif.cabang ? 'Pilih marketing' : 'Pilih cabang dulu'), ...createModal.options.sohoTifMarketingList.map((item) => h('option', { value: String(item.id || ''), key: item.id || item.nama_user }, item.nama_user || item.nama || '-'))])]),
+                h('div', { className: 'field-group', key: 'paket' }, [h('label', { className: 'field-label', key: 'label' }, 'Paket *'), h('select', { className: 'field-input', value: createModal.sohoTif.paket, onChange: (event) => updateSohoTif('paket', event.target.value), key: 'select' }, [h('option', { value: '', key: 'empty' }, createModal.sohoTif.cabang ? 'Pilih paket' : 'Pilih cabang dulu'), ...createModal.options.sohoTifPaketList.map((item) => h('option', { value: item.id || '', key: item.id || item.nama }, item.nama || '-'))])]),
+                h('div', { className: 'field-group', key: 'nama_company' }, [h('label', { className: 'field-label', key: 'label' }, 'Nama Company *'), h('input', { className: 'field-input', value: createModal.sohoTif.nama_company, onChange: (event) => updateSohoTif('nama_company', event.target.value), key: 'input' })]),
+                h('div', { className: 'field-group', key: 'pic' }, [h('label', { className: 'field-label', key: 'label' }, 'PIC *'), h('input', { className: 'field-input', value: createModal.sohoTif.pic, onChange: (event) => updateSohoTif('pic', event.target.value), key: 'input' })]),
+                h('div', { className: 'field-group', key: 'wa' }, [h('label', { className: 'field-label', key: 'label' }, 'No WhatsApp *'), h('input', { className: 'field-input', value: createModal.sohoTif.no_telp, onChange: (event) => updateSohoTif('no_telp', event.target.value), key: 'input' })]),
+                h('div', { className: 'field-group', key: 'wa_alt' }, [h('label', { className: 'field-label', key: 'label' }, 'No WA Alternatif'), h('input', { className: 'field-input', value: createModal.sohoTif.no_wa_alternatif, onChange: (event) => updateSohoTif('no_wa_alternatif', event.target.value), key: 'input' })]),
+                h('div', { className: 'field-group', key: 'email' }, [h('label', { className: 'field-label', key: 'label' }, 'Email *'), h('input', { className: 'field-input', type: 'email', value: createModal.sohoTif.email, onChange: (event) => updateSohoTif('email', event.target.value), key: 'input' })]),
+                h('div', { className: 'field-group sales-form-grid-full', key: 'alamat' }, [h('label', { className: 'field-label', key: 'label' }, 'Alamat *'), h('textarea', { className: 'field-input field-textarea', value: createModal.sohoTif.alamat, onChange: (event) => updateSohoTif('alamat', event.target.value), key: 'textarea' })]),
+                h('div', { className: 'field-group sales-form-grid-full', key: 'koordinat' }, [h('label', { className: 'field-label', key: 'label' }, 'Koordinat *'), h('input', { className: 'field-input', placeholder: '-10.0000000, 123.0000000', value: createModal.sohoTif.koordinat, onChange: (event) => updateSohoTif('koordinat', event.target.value), key: 'input' })]),
+                h('div', { className: 'field-group', key: 'ktp' }, [h('label', { className: 'field-label', key: 'label' }, 'Foto KTP PIC *'), h('input', { className: 'field-input', type: 'file', accept: 'image/*', onChange: (event) => updateSohoTif('foto_ktp', event.target.files?.[0] || null), key: 'input' })]),
+                h('div', { className: 'field-group', key: 'bangunan' }, [h('label', { className: 'field-label', key: 'label' }, 'Foto Bangunan *'), h('input', { className: 'field-input', type: 'file', accept: 'image/*', onChange: (event) => updateSohoTif('foto_bangunan', event.target.files?.[0] || null), key: 'input' })]),
+                h('div', { className: 'field-group', key: 'foto_npwp' }, [h('label', { className: 'field-label', key: 'label' }, 'Foto NPWP Company *'), h('input', { className: 'field-input', type: 'file', accept: 'image/*', onChange: handleSohoTifNPWPFileChange, key: 'input' })]),
+                h('div', { className: 'field-group', key: 'npwp' }, [h('label', { className: 'field-label', key: 'label' }, 'Nomor NPWP *'), h('input', { className: 'field-input', inputMode: 'numeric', maxLength: 16, value: createModal.sohoTif.npwp, onChange: (event) => updateSohoTif('npwp', onlyDigits(event.target.value)), placeholder: 'hanya angka', key: 'input' }), createModal.sohoTif.npwpOcrStatus ? h('div', { className: 'sales-helper-text', key: 'ocr-status' }, createModal.sohoTif.npwpOcrStatus) : null])
+              ]),
+              createModal.message ? h('div', { className: 'sales-form-message error', key: 'message' }, createModal.message) : null,
+              h('div', { className: 'sales-modal-actions', key: 'footer' }, [h('button', { className: 'link-button', type: 'button', onClick: () => setCreateModal(emptyCreateState()), key: 'cancel' }, 'Batal'), h('button', { className: 'link-button primary', type: 'button', disabled: createModal.sohoTifSubmitting, onClick: submitSohoTif, key: 'submit' }, createModal.sohoTifSubmitting ? 'Menyimpan...' : 'Simpan')])
+            ])
+      ];
+
+  return h(ReactLib.Fragment, null, [
+    h('div', { className: 'section-card', key: 'page' }, [
+      h('div', { className: 'sc-head', style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center' }, key: 'head' }, [
+        h('div', { key: 'copy' }, [
+          h('div', { className: 'sc-title', key: 'title' }, 'Sales Order'),
+          h('div', { className: 'sc-sub', key: 'sub' }, 'Pelanggan baru yang siap diproses ke work order')
+        ]),
+        canInputSo ? h('button', { className: 'link-button primary', type: 'button', onClick: openCreateModal, key: 'create' }, '+ Input SO') : null
+      ]),
+      h('div', { style: { padding: '20px' }, key: 'body' }, [
+        h('div', { style: { display: 'flex', gap: '10px', marginBottom: '15px', flexWrap: 'wrap', alignItems: 'center' }, key: 'toolbar' }, [
+          h('div', { style: { flex: 1, minWidth: '200px' }, key: 'search-wrap' }, [
+            h('input', { type: 'text', id: 'searchName', className: 'sales-input', style: { width: '100%' }, placeholder: 'Cari Nama / ID Pelanggan...', value: filters.search, onChange: (event) => setFilters((current) => ({ ...current, search: event.target.value, page: 1 })), key: 'search' })
+          ]),
+          h('select', { id: 'filterLimit', className: 'sales-select sales-select-small', value: String(filters.limit), onChange: (event) => setFilters((current) => ({ ...current, limit: Number(event.target.value || 10), page: 1 })), key: 'limit' }, [10, 25, 50, 100].map((limit) => h('option', { value: String(limit), key: limit }, String(limit)))),
+          h('select', { id: 'filterArea', className: 'sales-select', style: { width: '150px' }, value: filters.cabang, onChange: (event) => setFilters((current) => ({ ...current, cabang: event.target.value, page: 1 })), key: 'area' }, [h('option', { value: '', key: 'all' }, 'Semua Area'), ...state.cabangList.map((item) => h('option', { value: item.id || '', key: item.id || item.nama }, item.nama || '-'))]),
+          h(ReactLib.Fragment, { key: 'marketing-wrap' }, [
+            h('input', { list: 'listMarketing', id: 'filterMarketing', className: 'sales-input', style: { width: '200px' }, placeholder: 'Cari Marketing...', value: filters.marketing, onChange: (event) => setFilters((current) => ({ ...current, marketing: event.target.value, page: 1 })), key: 'marketing' }),
+            h('datalist', { id: 'listMarketing', key: 'marketing-list' }, state.marketingList.map((item) => h('option', { value: item.nama_user || '', key: item.id || item.nama_user })))
+          ])
+        ]),
+        h('div', { style: { overflow: 'auto' }, id: 'ikrTableWrapper', key: 'table-wrap' }, [
+          state.status === 'loading' ? h('div', { className: 'loading-state', style: { marginBottom: '14px' }, key: 'loading' }, [h('div', { className: 'loading-spinner', key: 'spinner' }), h('div', { className: 'loading-copy', key: 'copy' }, [h('strong', { key: 'title' }, 'Loading'), h('span', { key: 'sub' }, 'Memuat data sales order.')])]) : null,
+          state.status === 'unauthorized' ? h('div', { className: 'error-state', key: 'unauthorized' }, [h('h3', { key: 'title' }, 'Sesi belum tersedia'), h('p', { key: 'message' }, state.message), h('div', { className: 'action-row', key: 'actions' }, [h('button', { className: 'link-button', type: 'button', onClick: () => { window.location.href = './login.html'; }, key: 'login' }, 'Masuk')])])
+            : state.status === 'error' ? h('div', { className: 'error-state', key: 'error' }, [h('h3', { key: 'title' }, 'Gagal memuat sales order'), h('p', { key: 'message' }, state.message), h('div', { className: 'action-row', key: 'actions' }, [h('button', { className: 'link-button', type: 'button', onClick: () => fetchList(filters), key: 'retry' }, 'Muat Ulang')])])
+              : h('table', { className: 'table', key: 'table' }, [h('thead', { key: 'thead' }, [h('tr', { key: 'head-row' }, ['No', 'Area', 'ID Pelanggan', 'Nama Pelanggan', 'Tgl Daftar', 'Marketing', 'Status Langganan', 'Status IKR', 'Action'].map((label) => h('th', { key: label }, label)))]), h('tbody', { id: 'ikrBody', key: 'tbody' }, rows.length ? rows : [h('tr', { key: 'empty' }, [h('td', { colSpan: 9, className: 'muted', style: { textAlign: 'center', padding: '20px' }, key: 'value' }, 'Data tidak ditemukan')])])])
+        ]),
+        h('div', { id: 'ikrPagination', className: 'sales-footer', key: 'pagination' }, [
+          h('div', { className: 'sales-footer-text', key: 'text' }, `Halaman ${state.page} dari ${state.totalPage} \u2022 Total Data: ${state.totalData}`),
+          h('div', { className: 'sales-pagination', key: 'actions' }, [
+            h('button', { className: 'sales-page-btn', type: 'button', disabled: state.page <= 1, onClick: () => setFilters((current) => ({ ...current, page: 1 })), key: 'first' }, '\u00AB First'),
+          h('button', { className: 'sales-page-btn', type: 'button', disabled: state.page <= 1, onClick: () => setFilters((current) => ({ ...current, page: Math.max(1, current.page - 1) })), key: 'prev' }, '\u2039 Prev'),
+            ...buildPaginationItems(state.page, state.totalPage).map((item, index) => {
+              if (String(item).startsWith('ellipsis')) {
+                return h('span', { className: 'sales-page-info', key: `ellipsis-${index}` }, '...');
+              }
+              const pageNumber = Number(item || 1);
+              return h('button', {
+                className: pageNumber === state.page ? 'sales-page-btn active' : 'sales-page-btn',
+                type: 'button',
+                onClick: () => setFilters((current) => ({ ...current, page: pageNumber })),
+                key: `page-${pageNumber}`
+              }, String(pageNumber));
+            }),
+          h('button', { className: 'sales-page-btn', type: 'button', disabled: state.page >= state.totalPage, onClick: () => setFilters((current) => ({ ...current, page: Math.min(state.totalPage, current.page + 1) })), key: 'next' }, 'Next \u203A'),
+            h('button', { className: 'sales-page-btn', type: 'button', disabled: state.page >= state.totalPage, onClick: () => setFilters((current) => ({ ...current, page: state.totalPage })), key: 'last' }, 'Last \u00BB')
+          ])
+        ])
+      ])
+    ]),
+    detailModal.open ? renderModal(String(detailModal.data?.jenis_pelanggan || '') === 'soho_tif' ? 'Detail Netsmile SOHO' : 'Detail IKR / WO Baru', detailModal.data?.nama_company || detailModal.data?.nama_pelanggan || '-', detailContent, closeDetailModal, true) : null,
+    contractPreview.open ? h(ContractPreviewModal, {
+      url: contractPreview.url,
+      loading: contractPreview.loading,
+      onClose: () => setContractPreview({ open: false, loading: false, url: '', title: '' }),
+      onLoaded: () => setContractPreview((current) => ({ ...current, loading: false })),
+      key: 'contract-preview-modal'
+    }) : null,
+    imagePreview.open ? h(GalleryPreviewModal, { images: imagePreview.images, initialIndex: imagePreview.index, onClose: () => setImagePreview({ open: false, images: [], index: 0 }), key: 'image-preview' }) : null,
+    rejectModal.open ? renderModal('Reject Sales Order', rejectModal.nama, [h('div', { className: 'field-group', key: 'field' }, [h('label', { className: 'field-label', key: 'label' }, 'Alasan Batal'), h('textarea', { className: 'field-input field-textarea', value: rejectModal.alasan, onChange: (event) => setRejectModal((current) => ({ ...current, alasan: event.target.value, message: '' })), key: 'textarea' })]), rejectModal.message ? h('div', { className: 'sales-form-message error', key: 'message' }, rejectModal.message) : null, h('div', { className: 'sales-modal-actions', key: 'actions' }, [h('button', { className: 'link-button', type: 'button', onClick: () => setRejectModal({ open: false, id: '', kind: 'retail', nama: '', alasan: '', submitting: false, message: '' }), key: 'cancel' }, 'Batal'), h('button', { className: 'link-button primary', type: 'button', disabled: rejectModal.submitting, onClick: submitReject, key: 'submit' }, rejectModal.submitting ? 'Menyimpan...' : 'Reject')])], () => setRejectModal({ open: false, id: '', kind: 'retail', nama: '', alasan: '', submitting: false, message: '' })) : null,
+    createModal.open ? renderModal('Input SO', '', createContent, () => setCreateModal(emptyCreateState()), true) : null
+  ]);
+}
+
+
+
+

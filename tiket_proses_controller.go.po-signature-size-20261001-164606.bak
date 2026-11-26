@@ -1,0 +1,2042 @@
+package controllers
+
+import (
+	"context"
+	"crypto/md5"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"html/template"
+	"math"
+	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"superspace/rest-api-go/models"
+	"superspace/rest-api-go/utils"
+)
+
+type TiketProsesController struct {
+	App *models.AppContext
+}
+
+type perubahanLayananReconfigRequest struct {
+	IDTiket  int    `json:"id_tiket"`
+	Mikrotik string `json:"mikrotik"`
+	Profil   string `json:"profil"`
+	Catatan  string `json:"catatan"`
+}
+
+func NewTiketProsesController(app *models.AppContext) *TiketProsesController {
+	return &TiketProsesController{App: app}
+}
+
+func (c *TiketProsesController) List(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		utils.Error(w, http.StatusMethodNotAllowed, "Method tidak diizinkan", nil)
+		return
+	}
+	user := utils.CurrentUser(r)
+	if user == nil || user.ID <= 0 {
+		utils.Error(w, http.StatusUnauthorized, "Token login tidak valid", nil)
+		return
+	}
+	if err := utils.RequireAccessKey(r.Context(), c.App.DB, user, "page.tiket-proses"); err != nil {
+		utils.Error(w, http.StatusForbidden, err.Error(), nil)
+		return
+	}
+	if err := utils.EnsureTicketTable(r.Context(), c.App.DB); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal menyiapkan tabel tiket", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	if err := utils.EnsureCorporateCustomerExtras(r.Context(), c.App.DB); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal menyiapkan tabel pelanggan dedicated", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	if err := utils.EnsureSohoTable(r.Context(), c.App.DB); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal menyiapkan tabel Soho", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+
+	helper := NewTiketBaruController(c.App)
+	page := maxInt(1, parseInt(r.URL.Query().Get("page"), 1))
+	limit := maxInt(1, parseInt(r.URL.Query().Get("limit"), 10))
+	search := strings.TrimSpace(r.URL.Query().Get("search"))
+	kategori := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("kategori")))
+	offset := (page - 1) * limit
+
+	where, args, err := c.buildTiketProsesWhere(r.Context(), user, search, kategori)
+	if err != nil {
+		utils.Error(w, http.StatusForbidden, err.Error(), nil)
+		return
+	}
+	whereSQL := "WHERE " + strings.Join(where, " AND ")
+
+	versionSQL := `
+		SELECT
+			t.id_tiket,
+			t.status_tiket,
+			COALESCE(t.approval_status, '') AS approval_status,
+			COALESCE(t.penanganan, '') AS penanganan,
+			COALESCE(t.teknisi_id, '') AS teknisi_id,
+			COALESCE(t.teknisi_nama, '') AS teknisi_nama,
+			COALESCE(t.tanggal_proses, '') AS tanggal_proses,
+			COALESCE(t.tanggal_selesai, '') AS tanggal_selesai,
+			COALESCE(r.status_psb, '') AS status_psb,
+			COALESCE(s.id_soho, '') AS id_soho,
+			COALESCE(s.nomor_po, '') AS nomor_po,
+			COALESCE(s.po_status, '') AS po_status,
+			COALESCE(CAST(s.po_signed_at AS CHAR), '') AS po_signed_at,
+			COALESCE(c.vendor_layanan, s.vendor_layanan, '') AS vendor_layanan,
+			COALESCE(r.mikrotik, c.mikrotik, s.mikrotik, '') AS mikrotik_id,
+			COALESCE(r.profil, c.profil, s.profil, '') AS profil_id,
+			COALESCE(r.sn_onu, '') AS sn_onu,
+			COALESCE(r.onu_id, '') AS onu_id,
+			COALESCE(s.id_order, '') AS id_order,
+			COALESCE(s.domain_layanan, '') AS domain_layanan,
+			COALESCE(s.username_layanan, '') AS username_layanan,
+			COALESCE(s.password_layanan, '') AS password_layanan,
+			COALESCE(c.svlan, s.svlan, '') AS svlan,
+			COALESCE(c.cvlan, s.cvlan, '') AS cvlan,
+			COALESCE(c.olt_vendor, s.olt_vendor, '') AS olt_vendor,
+			COALESCE(c.sn_ont, s.sn_ont, '') AS sn_ont,
+			COALESCE(c.tgl_aktif, s.tgl_aktif, '') AS tgl_aktif,
+			COALESCE(c.jatuh_tempo, s.jatuh_tempo, '') AS jatuh_tempo,
+			COALESCE(r.eviden_redaman, '') AS eviden_redaman,
+			COALESCE(r.eviden_speedtest, '') AS eviden_speedtest,
+			COALESCE(r.eviden_labelodp, '') AS eviden_labelodp,
+			COALESCE(pl.jenis_pelanggan, t.jenis_pelanggan, '') AS jenis_pelanggan,
+			COALESCE(pl.jenis_perubahan, '') AS perubahan_jenis,
+			COALESCE(pl.paket_baru_label, '') AS perubahan_paket_baru_label,
+			COALESCE(pl.odp_baru_label, '') AS perubahan_odp_baru_label
+		FROM tb_tiket t
+		LEFT JOIN tb_pelanggan r
+			ON CONVERT(r.id_pelanggan USING utf8mb4) COLLATE utf8mb4_unicode_ci
+			 = CONVERT(t.id_pelanggan USING utf8mb4) COLLATE utf8mb4_unicode_ci
+		LEFT JOIN tb_pelanggan_corporate c
+			ON CONVERT(c.id_pelanggan USING utf8mb4) COLLATE utf8mb4_unicode_ci
+			 = CONVERT(t.id_pelanggan USING utf8mb4) COLLATE utf8mb4_unicode_ci
+		LEFT JOIN tb_perubahan_layanan pl
+			ON CONVERT(pl.id_perubahan USING utf8mb4) COLLATE utf8mb4_unicode_ci = CONVERT(t.referensi_id USING utf8mb4) COLLATE utf8mb4_unicode_ci
+			AND COALESCE(t.referensi_tipe, '') = 'perubahan_layanan'
+			AND COALESCE(pl.na, '0') = '0'
+		LEFT JOIN tb_pelanggan_soho s
+			ON (
+				CONVERT(s.id_soho USING utf8mb4) COLLATE utf8mb4_unicode_ci = CONVERT(t.referensi_id USING utf8mb4) COLLATE utf8mb4_unicode_ci
+				OR CONVERT(s.id_pelanggan USING utf8mb4) COLLATE utf8mb4_unicode_ci = CONVERT(t.id_pelanggan USING utf8mb4) COLLATE utf8mb4_unicode_ci
+				OR (
+					COALESCE(t.referensi_tipe, '') = 'perubahan_layanan'
+					AND COALESCE(pl.jenis_pelanggan, '') = 'soho'
+					AND CONVERT(s.id_pelanggan USING utf8mb4) COLLATE utf8mb4_unicode_ci = CONVERT(pl.id_pelanggan USING utf8mb4) COLLATE utf8mb4_unicode_ci
+				)
+			)
+			AND COALESCE(s.na, '0') = '0'
+		` + whereSQL + `
+		ORDER BY COALESCE(t.tanggal_proses, t.tanggal_buat) DESC, t.id_tiket DESC
+	`
+	versionRows, err := helper.queryRowsAsMaps(r.Context(), versionSQL, args...)
+	if err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal membaca versi list Tiket Proses", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	versionBytes, _ := json.Marshal(versionRows)
+	versionHash := md5.Sum(versionBytes)
+	listVersion := fmt.Sprintf("%d:%s", len(versionRows), hex.EncodeToString(versionHash[:]))
+
+	countSQL := `
+		SELECT COUNT(*) AS total
+		FROM tb_tiket t
+		LEFT JOIN tb_pelanggan r
+			ON CONVERT(r.id_pelanggan USING utf8mb4) COLLATE utf8mb4_unicode_ci
+			 = CONVERT(t.id_pelanggan USING utf8mb4) COLLATE utf8mb4_unicode_ci
+		LEFT JOIN tb_pelanggan_corporate c
+			ON CONVERT(c.id_pelanggan USING utf8mb4) COLLATE utf8mb4_unicode_ci
+			 = CONVERT(t.id_pelanggan USING utf8mb4) COLLATE utf8mb4_unicode_ci
+		LEFT JOIN tb_perubahan_layanan pl
+			ON CONVERT(pl.id_perubahan USING utf8mb4) COLLATE utf8mb4_unicode_ci = CONVERT(t.referensi_id USING utf8mb4) COLLATE utf8mb4_unicode_ci
+			AND COALESCE(t.referensi_tipe, '') = 'perubahan_layanan'
+			AND COALESCE(pl.na, '0') = '0'
+		LEFT JOIN tb_pelanggan_soho s
+			ON (
+				CONVERT(s.id_soho USING utf8mb4) COLLATE utf8mb4_unicode_ci = CONVERT(t.referensi_id USING utf8mb4) COLLATE utf8mb4_unicode_ci
+				OR CONVERT(s.id_pelanggan USING utf8mb4) COLLATE utf8mb4_unicode_ci = CONVERT(t.id_pelanggan USING utf8mb4) COLLATE utf8mb4_unicode_ci
+				OR (
+					COALESCE(t.referensi_tipe, '') = 'perubahan_layanan'
+					AND COALESCE(pl.jenis_pelanggan, '') = 'soho'
+					AND CONVERT(s.id_pelanggan USING utf8mb4) COLLATE utf8mb4_unicode_ci = CONVERT(pl.id_pelanggan USING utf8mb4) COLLATE utf8mb4_unicode_ci
+				)
+			)
+			AND COALESCE(s.na, '0') = '0'
+		` + whereSQL
+	var totalData int
+	if err := c.App.DB.QueryRowContext(r.Context(), countSQL, args...).Scan(&totalData); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal menghitung data Tiket Proses", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	totalPage := 1
+	if totalData > 0 {
+		totalPage = (totalData + limit - 1) / limit
+	}
+
+	if strings.TrimSpace(r.URL.Query().Get("version_only")) == "1" {
+		utils.Success(w, "Versi list Tiket Proses", map[string]interface{}{
+			"totalData":   totalData,
+			"totalPage":   totalPage,
+			"listVersion": listVersion,
+		})
+		return
+	}
+
+	listSQL := `
+		SELECT
+			t.id_tiket AS id_keluhan,
+			t.id_tiket,
+			t.nomor_tiket,
+			t.id_pelanggan,
+			COALESCE(r.id_psb, '') AS id_psb,
+			COALESCE(s.id_soho, '') AS id_soho,
+			t.kategori_tiket,
+			COALESCE(pl.jenis_pelanggan, t.jenis_pelanggan, '') AS jenis_pelanggan,
+			COALESCE(t.referensi_tipe, '') AS referensi_tipe,
+			t.referensi_id,
+			t.judul_tiket AS judul_keluhan,
+			t.isi_tiket AS isi_keluhan,
+			t.gambar,
+			t.masalah,
+			t.penanganan,
+			t.approval_status,
+			t.approval_by,
+			t.approval_at,
+			t.no_wa,
+			'proses' AS status_keluhan,
+			t.teknisi_id,
+			t.teknisi_nama,
+			t.tanggal_proses,
+			t.tanggal_selesai,
+			t.tanggal_buat AS tanggal,
+			COALESCE(r.status_psb, '') AS status_psb,
+			COALESCE(r.teknisi_penarikan, '') AS teknisi_penarikan,
+			COALESCE(r.mikrotik, c.mikrotik, s.mikrotik, '') AS mikrotik_id,
+			COALESCE(r.profil, c.profil, s.profil, '') AS profil_id,
+			COALESCE(r.sn_onu, '') AS sn_onu,
+			COALESCE(r.onu_id, '') AS onu_id,
+			COALESCE(r.eviden_redaman, '') AS eviden_redaman,
+			COALESCE(r.eviden_speedtest, '') AS eviden_speedtest,
+			COALESCE(r.eviden_labelodp, '') AS eviden_labelodp,
+			COALESCE(s.id_order, '') AS id_order,
+			COALESCE(s.nomor_po, '') AS nomor_po,
+			COALESCE(s.po_status, '') AS po_status,
+			COALESCE(CAST(s.po_signed_at AS CHAR), '') AS po_signed_at,
+			COALESCE(c.vendor_layanan, s.vendor_layanan, '') AS vendor_layanan,
+			COALESCE(s.domain_layanan, '') AS domain_layanan,
+			COALESCE(s.username_layanan, '') AS username_layanan,
+			COALESCE(s.password_layanan, '') AS password_layanan,
+			COALESCE(c.svlan, s.svlan, '') AS svlan,
+			COALESCE(c.cvlan, s.cvlan, '') AS cvlan,
+			COALESCE(c.olt_vendor, s.olt_vendor, '') AS olt_vendor,
+			COALESCE(c.sn_ont, s.sn_ont, '') AS sn_ont,
+			COALESCE(c.tgl_aktif, s.tgl_aktif, '') AS tgl_aktif,
+			COALESCE(c.jatuh_tempo, s.jatuh_tempo, '') AS jatuh_tempo,
+			COALESCE(r.paket, s.paket, '') AS paket_id,
+			COALESCE(rpk.nama_paket, spk.nama_paket, s.paket, CASE WHEN COALESCE(c.bandwith, 0) > 0 THEN CONCAT(c.bandwith, ' Mbps') ELSE '' END) AS nama_paket,
+			COALESCE(pl.jenis_perubahan, '') AS perubahan_jenis,
+			COALESCE(pl.paket_lama_label, '') AS perubahan_paket_lama_label,
+			COALESCE(pl.paket_baru_label, '') AS perubahan_paket_baru_label,
+			COALESCE(pl.odp_lama_label, '') AS perubahan_odp_lama_label,
+			COALESCE(pl.odp_baru_label, '') AS perubahan_odp_baru_label,
+			COALESCE(r.nama_pelanggan, c.nama_pelanggan, t.nama_pelapor) AS nama_pelanggan,
+			COALESCE(r.alamat, c.alamat, s.alamat, '') AS alamat,
+			COALESCE(cb.nama_cabang, t.cabang) AS nama_cabang,
+			COALESCE(pr.nama_perusahaan, t.perusahaan) AS nama_perusahaan
+		FROM tb_tiket t
+		LEFT JOIN tb_pelanggan r
+			ON CONVERT(r.id_pelanggan USING utf8mb4) COLLATE utf8mb4_unicode_ci
+			 = CONVERT(t.id_pelanggan USING utf8mb4) COLLATE utf8mb4_unicode_ci
+		LEFT JOIN tb_pelanggan_corporate c
+			ON CONVERT(c.id_pelanggan USING utf8mb4) COLLATE utf8mb4_unicode_ci
+			 = CONVERT(t.id_pelanggan USING utf8mb4) COLLATE utf8mb4_unicode_ci
+		LEFT JOIN tb_perubahan_layanan pl
+			ON CONVERT(pl.id_perubahan USING utf8mb4) COLLATE utf8mb4_unicode_ci = CONVERT(t.referensi_id USING utf8mb4) COLLATE utf8mb4_unicode_ci
+			AND COALESCE(t.referensi_tipe, '') = 'perubahan_layanan'
+			AND COALESCE(pl.na, '0') = '0'
+		LEFT JOIN tb_pelanggan_soho s
+			ON (
+				CONVERT(s.id_soho USING utf8mb4) COLLATE utf8mb4_unicode_ci = CONVERT(t.referensi_id USING utf8mb4) COLLATE utf8mb4_unicode_ci
+				OR CONVERT(s.id_pelanggan USING utf8mb4) COLLATE utf8mb4_unicode_ci = CONVERT(t.id_pelanggan USING utf8mb4) COLLATE utf8mb4_unicode_ci
+				OR (
+					COALESCE(t.referensi_tipe, '') = 'perubahan_layanan'
+					AND COALESCE(pl.jenis_pelanggan, '') = 'soho'
+					AND CONVERT(s.id_pelanggan USING utf8mb4) COLLATE utf8mb4_unicode_ci = CONVERT(pl.id_pelanggan USING utf8mb4) COLLATE utf8mb4_unicode_ci
+				)
+			)
+			AND COALESCE(s.na, '0') = '0'
+		LEFT JOIN tb_paket rpk
+			ON CONVERT(r.paket USING utf8mb4) COLLATE utf8mb4_unicode_ci
+			 = CONVERT(rpk.id_paket USING utf8mb4) COLLATE utf8mb4_unicode_ci
+		LEFT JOIN tb_paket spk
+			ON CONVERT(s.paket USING utf8mb4) COLLATE utf8mb4_unicode_ci
+			 = CONVERT(spk.id_paket USING utf8mb4) COLLATE utf8mb4_unicode_ci
+		LEFT JOIN tb_cabang cb ON cb.id_cabang = CONVERT(t.cabang USING utf8mb4) COLLATE utf8mb4_unicode_ci
+		LEFT JOIN tb_profile pr ON pr.id_profile = CONVERT(t.perusahaan USING utf8mb4)
+		` + whereSQL + `
+		ORDER BY COALESCE(t.tanggal_proses, t.tanggal_buat) DESC, t.id_tiket DESC
+		LIMIT ? OFFSET ?
+	`
+	listArgs := append(append([]interface{}{}, args...), limit, offset)
+	rows, err := helper.queryRowsAsMaps(r.Context(), listSQL, listArgs...)
+	if err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal mengambil daftar Tiket Proses", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+
+	for _, row := range rows {
+		approvalStatus := strings.ToLower(strings.TrimSpace(asString(row["approval_status"])))
+		kategoriTiket := strings.ToLower(strings.TrimSpace(asString(row["kategori_tiket"])))
+		teknisiID := asString(row["teknisi_id"])
+		isSoho := strings.ToLower(strings.TrimSpace(asString(row["referensi_tipe"]))) == "soho" || strings.TrimSpace(asString(row["id_soho"])) != ""
+		sohoNeedsPO := isSoho && utils.NeedsProviderPO(asString(row["vendor_layanan"]))
+		sohoPOSigned := strings.ToLower(strings.TrimSpace(asString(row["po_status"]))) == "signed" || strings.TrimSpace(asString(row["po_signed_at"])) != ""
+
+		row["tanggal_proses"] = formatDateTimeLegacy(asString(row["tanggal_proses"]))
+		row["tanggal"] = formatDateTimeLegacy(asString(row["tanggal"]))
+		row["stage_note"] = tiketProsesStageNote(row)
+		row["can_detail"] = true
+		row["can_approve"] = kategoriTiket != "ikr" && approvalStatus == "menunggu" && c.canApproveTiketProses(user)
+		row["can_close"] = kategoriTiket != "ikr" && helper.canCloseTiketBaru(r.Context(), user, approvalStatus, teknisiID)
+		row["can_print_po"] = sohoNeedsPO && sohoPOSigned && helper.hasAccessKey(r.Context(), user, "action.tiket-baru.soho.print-po")
+	}
+
+	utils.Success(w, "Daftar Tiket Proses", map[string]interface{}{
+		"data":         rows,
+		"page":         page,
+		"limit":        limit,
+		"listVersion":  listVersion,
+		"kategoriList": []map[string]interface{}{{"id": "gangguan", "nama": "Gangguan"}, {"id": "ikr", "nama": "IKR"}, {"id": "corporate", "nama": "Corporate"}, {"id": "lainnya", "nama": "Lainnya"}},
+		"totalData":    totalData,
+		"totalPage":    totalPage,
+	})
+}
+
+func (c *TiketProsesController) Detail(w http.ResponseWriter, r *http.Request) {
+	helper := NewTiketBaruController(c.App)
+	cloned := r.Clone(r.Context())
+	cloned.URL.Path = strings.Replace(r.URL.Path, "/api/v1/tiket-proses/", "/api/v1/tiket-baru/", 1)
+	helper.Detail(w, cloned)
+}
+
+func (c *TiketProsesController) Approve(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		utils.Error(w, http.StatusMethodNotAllowed, "Method tidak diizinkan", nil)
+		return
+	}
+	user := utils.CurrentUser(r)
+	if user == nil || user.ID <= 0 {
+		utils.Error(w, http.StatusUnauthorized, "Token login tidak valid", nil)
+		return
+	}
+	if err := utils.RequireAccessKey(r.Context(), c.App.DB, user, "action.tiket-proses.approve"); err != nil {
+		utils.Error(w, http.StatusForbidden, err.Error(), nil)
+		return
+	}
+	if err := utils.EnsureTicketTable(r.Context(), c.App.DB); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal menyiapkan tabel tiket", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	if err := utils.EnsureCorporateCustomerExtras(r.Context(), c.App.DB); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal menyiapkan tabel pelanggan dedicated", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	if err := utils.EnsureSohoTable(r.Context(), c.App.DB); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal menyiapkan tabel Soho", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+
+	idKeluhan, err := c.readTicketID(r)
+	if err != nil || idKeluhan <= 0 {
+		utils.Error(w, http.StatusBadRequest, "ID tiket tidak valid", nil)
+		return
+	}
+
+	ticket, err := c.findTicketByID(r.Context(), idKeluhan)
+	if err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal membaca tiket proses", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	if ticket == nil || strings.ToLower(strings.TrimSpace(asString(ticket["status_tiket"]))) != "proses" {
+		utils.Error(w, http.StatusNotFound, "Tiket proses tidak ditemukan", nil)
+		return
+	}
+	if strings.TrimSpace(user.Perusahaan) != "" && strings.TrimSpace(asString(ticket["perusahaan"])) != strings.TrimSpace(user.Perusahaan) {
+		utils.Error(w, http.StatusForbidden, "Anda tidak memiliki akses ke tiket ini", nil)
+		return
+	}
+	scope := normalizeScope(utils.CurrentScopeForMenu(r.Context(), c.App.DB, user, "page.tiket-proses", "wo_proses"))
+	if strings.TrimSpace(asString(ticket["cabang"])) != "" && !salesScopeBranchAllowed(user, scope, asString(ticket["cabang"])) {
+		utils.Error(w, http.StatusForbidden, "Anda tidak memiliki akses ke cabang tiket ini", nil)
+		return
+	}
+	if !salesScopeAllowsRecord(scope, user, asString(ticket["marketing"]), asString(ticket["teknisi_id"])) {
+		utils.Error(w, http.StatusForbidden, "Anda tidak memiliki akses ke tiket ini", nil)
+		return
+	}
+	if !c.canApproveTiketProses(user) {
+		utils.Error(w, http.StatusForbidden, "Anda tidak memiliki akses approve tiket ini", nil)
+		return
+	}
+	if strings.ToLower(strings.TrimSpace(asString(ticket["approval_status"]))) != "menunggu" {
+		utils.Error(w, http.StatusBadRequest, "Tiket ini belum menunggu approval", nil)
+		return
+	}
+
+	now := time.Now().In(c.App.Location).Format("2006-01-02 15:04:05")
+	tx, err := c.App.DB.BeginTx(r.Context(), nil)
+	if err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal memulai transaksi approve tiket", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(r.Context(), `
+		UPDATE tb_tiket
+		SET status_tiket = 'selesai',
+			approval_status = 'disetujui',
+			approval_by = ?,
+			approval_at = ?,
+			tanggal_selesai = ?
+		WHERE id_tiket = ?
+		LIMIT 1
+	`, fmt.Sprintf("%d", user.ID), now, now, idKeluhan); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal approve tiket", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+
+	if strings.ToLower(strings.TrimSpace(asString(ticket["kategori_tiket"]))) == "corporate" {
+		if _, err := tx.ExecContext(r.Context(), `
+			UPDATE tb_pelanggan_corporate
+			SET status_berlangganan = '0'
+			WHERE id_pelanggan = ?
+			  AND COALESCE(na, '0') = '0'
+			LIMIT 1
+		`, asString(ticket["id_pelanggan"])); err != nil {
+			utils.Error(w, http.StatusInternalServerError, "Gagal mengaktifkan pelanggan corporate", map[string]interface{}{"detail": err.Error()})
+			return
+		}
+	}
+	if strings.EqualFold(strings.TrimSpace(asString(ticket["referensi_tipe"])), "perubahan_layanan") {
+		perubahan := NewPerubahanLayananController(c.App)
+		if err := perubahan.finishPerubahanFromTicketTx(r.Context(), tx, user, asString(ticket["referensi_id"]), asString(ticket["penanganan"])); err != nil {
+			utils.Error(w, http.StatusInternalServerError, "Gagal menyelesaikan perubahan layanan", map[string]interface{}{"detail": err.Error()})
+			return
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal menyimpan approve tiket", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+
+	utils.Success(w, "Tiket berhasil di-close", map[string]interface{}{"id_keluhan": idKeluhan})
+}
+
+func (c *TiketProsesController) RejectApproval(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		utils.Error(w, http.StatusMethodNotAllowed, "Method tidak diizinkan", nil)
+		return
+	}
+	user := utils.CurrentUser(r)
+	if user == nil || user.ID <= 0 {
+		utils.Error(w, http.StatusUnauthorized, "Token login tidak valid", nil)
+		return
+	}
+	if err := utils.RequireAccessKey(r.Context(), c.App.DB, user, "action.tiket-proses.approve"); err != nil {
+		utils.Error(w, http.StatusForbidden, err.Error(), nil)
+		return
+	}
+	if err := utils.EnsureTicketTable(r.Context(), c.App.DB); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal menyiapkan tabel tiket", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	if err := utils.EnsureCorporateCustomerExtras(r.Context(), c.App.DB); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal menyiapkan tabel pelanggan dedicated", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	if err := utils.EnsureSohoTable(r.Context(), c.App.DB); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal menyiapkan tabel Soho", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+
+	idKeluhan, err := c.readTicketID(r)
+	if err != nil || idKeluhan <= 0 {
+		utils.Error(w, http.StatusBadRequest, "ID tiket tidak valid", nil)
+		return
+	}
+
+	ticket, err := c.findTicketByID(r.Context(), idKeluhan)
+	if err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal membaca tiket proses", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	if ticket == nil || strings.ToLower(strings.TrimSpace(asString(ticket["status_tiket"]))) != "proses" {
+		utils.Error(w, http.StatusNotFound, "Tiket proses tidak ditemukan", nil)
+		return
+	}
+	if strings.TrimSpace(user.Perusahaan) != "" && strings.TrimSpace(asString(ticket["perusahaan"])) != strings.TrimSpace(user.Perusahaan) {
+		utils.Error(w, http.StatusForbidden, "Anda tidak memiliki akses ke tiket ini", nil)
+		return
+	}
+	scope := normalizeScope(utils.CurrentScopeForMenu(r.Context(), c.App.DB, user, "page.tiket-proses", "wo_proses"))
+	if strings.TrimSpace(asString(ticket["cabang"])) != "" && !salesScopeBranchAllowed(user, scope, asString(ticket["cabang"])) {
+		utils.Error(w, http.StatusForbidden, "Anda tidak memiliki akses ke cabang tiket ini", nil)
+		return
+	}
+	if !salesScopeAllowsRecord(scope, user, asString(ticket["marketing"]), asString(ticket["teknisi_id"])) {
+		utils.Error(w, http.StatusForbidden, "Anda tidak memiliki akses ke tiket ini", nil)
+		return
+	}
+	if !c.canApproveTiketProses(user) {
+		utils.Error(w, http.StatusForbidden, "Anda tidak memiliki akses approve tiket ini", nil)
+		return
+	}
+	if strings.ToLower(strings.TrimSpace(asString(ticket["approval_status"]))) != "menunggu" {
+		utils.Error(w, http.StatusBadRequest, "Tiket ini belum menunggu approval", nil)
+		return
+	}
+
+	if _, err := c.App.DB.ExecContext(r.Context(), `
+		UPDATE tb_tiket
+		SET approval_status = 'none',
+			approval_by = NULL,
+			approval_at = NULL,
+			gambar = '',
+			tanggal_selesai = NULL
+		WHERE id_tiket = ?
+		LIMIT 1
+	`, idKeluhan); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal menolak eviden Tiket", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+
+	utils.Success(w, "Eviden Tiket berhasil ditolak dan dikembalikan ke tahap upload", map[string]interface{}{"id_keluhan": idKeluhan})
+}
+
+func (c *TiketProsesController) PerubahanReconfig(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		utils.Error(w, http.StatusMethodNotAllowed, "Method tidak diizinkan", nil)
+		return
+	}
+	user := utils.CurrentUser(r)
+	if user == nil || user.ID <= 0 {
+		utils.Error(w, http.StatusUnauthorized, "Token login tidak valid", nil)
+		return
+	}
+	if err := utils.RequireAccessKey(r.Context(), c.App.DB, user, "action.work-order.activate"); err != nil {
+		utils.Error(w, http.StatusForbidden, err.Error(), nil)
+		return
+	}
+
+	var input perubahanLayananReconfigRequest
+	if err := utils.DecodeJSON(r, &input); err != nil {
+		utils.Error(w, http.StatusBadRequest, "Body JSON tidak valid", nil)
+		return
+	}
+	input.Mikrotik = strings.TrimSpace(input.Mikrotik)
+	input.Profil = strings.TrimSpace(input.Profil)
+	input.Catatan = strings.TrimSpace(input.Catatan)
+	if input.IDTiket <= 0 {
+		utils.Error(w, http.StatusBadRequest, "ID tiket tidak valid", nil)
+		return
+	}
+
+	ticket, err := c.findTicketByID(r.Context(), input.IDTiket)
+	if err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal membaca tiket proses", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	if ticket == nil || strings.ToLower(strings.TrimSpace(asString(ticket["status_tiket"]))) != "proses" {
+		utils.Error(w, http.StatusNotFound, "Tiket proses tidak ditemukan", nil)
+		return
+	}
+	if !strings.EqualFold(strings.TrimSpace(asString(ticket["referensi_tipe"])), "perubahan_layanan") {
+		utils.Error(w, http.StatusBadRequest, "Tiket ini bukan perubahan layanan", nil)
+		return
+	}
+	if strings.TrimSpace(user.Perusahaan) != "" && strings.TrimSpace(asString(ticket["perusahaan"])) != strings.TrimSpace(user.Perusahaan) {
+		utils.Error(w, http.StatusForbidden, "Anda tidak memiliki akses ke tiket ini", nil)
+		return
+	}
+	scope := normalizeScope(utils.CurrentScopeForMenu(r.Context(), c.App.DB, user, "page.tiket-proses", "wo_proses"))
+	if strings.TrimSpace(asString(ticket["cabang"])) != "" && !salesScopeBranchAllowed(user, scope, asString(ticket["cabang"])) {
+		utils.Error(w, http.StatusForbidden, "Anda tidak memiliki akses ke cabang tiket ini", nil)
+		return
+	}
+	if !salesScopeAllowsRecord(scope, user, asString(ticket["marketing"]), asString(ticket["teknisi_id"])) {
+		utils.Error(w, http.StatusForbidden, "Anda tidak memiliki akses ke tiket ini", nil)
+		return
+	}
+
+	perubahan := NewPerubahanLayananController(c.App)
+	record, err := perubahan.readPerubahan(r.Context(), parseInt(asString(ticket["referensi_id"]), 0))
+	if err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal membaca perubahan layanan", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	jenisPelanggan := normalizePerubahanJenisPelanggan(asString(record["jenis_pelanggan"]))
+	if jenisPelanggan == "soho" {
+		if err := c.markPerubahanVendorDone(r.Context(), input.IDTiket, record, input.Catatan); err != nil {
+			utils.Error(w, http.StatusInternalServerError, "Gagal menyimpan proses perubahan vendor", map[string]interface{}{"detail": err.Error()})
+			return
+		}
+		utils.Success(w, "Proses perubahan vendor berhasil disimpan", map[string]interface{}{"id_tiket": input.IDTiket})
+		return
+	}
+	if jenisPelanggan != "retail" {
+		utils.Error(w, http.StatusBadRequest, "Reconfig perubahan layanan ini hanya untuk pelanggan retail", nil)
+		return
+	}
+
+	jenisPerubahan := strings.TrimSpace(strings.ToLower(asString(record["jenis_perubahan"])))
+	if (jenisPerubahan == "upgrade_paket" || jenisPerubahan == "downgrade_paket") && input.Profil == "" {
+		utils.Error(w, http.StatusBadRequest, "Profil Mikrotik wajib dipilih untuk upgrade/downgrade paket", nil)
+		return
+	}
+
+	idPelanggan := strings.TrimSpace(asString(record["id_pelanggan"]))
+	var pppoe, currentMikrotik, currentProfil string
+	if err := c.App.DB.QueryRowContext(r.Context(), `
+		SELECT COALESCE(pppoe, ''), COALESCE(mikrotik, ''), COALESCE(profil, '')
+		FROM tb_pelanggan
+		WHERE id_pelanggan = ? AND COALESCE(na, '0') = '0'
+		LIMIT 1
+	`, idPelanggan).Scan(&pppoe, &currentMikrotik, &currentProfil); err != nil {
+		if err == sql.ErrNoRows {
+			utils.Error(w, http.StatusNotFound, "Data pelanggan tidak ditemukan", nil)
+			return
+		}
+		utils.Error(w, http.StatusInternalServerError, "Gagal membaca data pelanggan", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	if input.Mikrotik == "" {
+		input.Mikrotik = strings.TrimSpace(currentMikrotik)
+	}
+	if input.Profil == "" {
+		input.Profil = strings.TrimSpace(currentProfil)
+	}
+
+	profilValue := strings.TrimSpace(input.Profil)
+	if input.Mikrotik != "" && input.Profil != "" {
+		if err := c.App.DB.QueryRowContext(r.Context(), `
+			SELECT nama_profil
+			FROM mikrotik_profil
+			WHERE na = '0'
+			  AND cabang = ?
+			  AND mikrotik = ?
+			  AND (id_profile = ? OR nama_profil = ?)
+			ORDER BY id_profile ASC
+			LIMIT 1
+		`, asString(record["cabang"]), input.Mikrotik, input.Profil, input.Profil).Scan(&profilValue); err != nil {
+			if err == sql.ErrNoRows {
+				utils.Error(w, http.StatusBadRequest, "Profil tidak valid untuk Mikrotik yang dipilih", nil)
+				return
+			}
+			utils.Error(w, http.StatusInternalServerError, "Gagal validasi profil Mikrotik", map[string]interface{}{"detail": err.Error()})
+			return
+		}
+	}
+
+	tx, err := c.App.DB.BeginTx(r.Context(), nil)
+	if err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal memulai reconfig perubahan layanan", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	defer tx.Rollback()
+
+	if err := perubahan.applyPerubahanCustomerTx(r.Context(), tx, user, record); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal menerapkan data perubahan layanan", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	if input.Mikrotik != "" || profilValue != "" {
+		if _, err := tx.ExecContext(r.Context(), `
+			UPDATE tb_pelanggan
+			SET mikrotik = COALESCE(NULLIF(?, ''), mikrotik),
+				profil = COALESCE(NULLIF(?, ''), profil)
+			WHERE id_pelanggan = ? AND COALESCE(na, '0') = '0'
+			LIMIT 1
+		`, input.Mikrotik, profilValue, idPelanggan); err != nil {
+			utils.Error(w, http.StatusInternalServerError, "Gagal menyimpan profil pelanggan", map[string]interface{}{"detail": err.Error()})
+			return
+		}
+	}
+
+	if strings.TrimSpace(pppoe) != "" && strings.TrimSpace(profilValue) != "" {
+		if err := utils.RadiusUpsertMikrotikGroup(r.Context(), strings.TrimSpace(pppoe), strings.TrimSpace(profilValue)); err != nil {
+			utils.Error(w, http.StatusInternalServerError, "Gagal update profil radius", map[string]interface{}{"detail": err.Error()})
+			return
+		}
+	}
+
+	reconfigNote := fmt.Sprintf("[PERUBAHAN_LAYANAN_RECONFIG_DONE]\nReconfig %s disimpan. Mikrotik: %s. Profil: %s.", perubahanJenisLabel(jenisPerubahan), textValueForTicket(input.Mikrotik), textValueForTicket(profilValue))
+	if _, err := tx.ExecContext(r.Context(), `
+		UPDATE tb_tiket
+		SET masalah = COALESCE(NULLIF(masalah, ''), isi_tiket, judul_tiket),
+			penanganan = TRIM(CONCAT(COALESCE(NULLIF(penanganan, ''), ''), CASE WHEN COALESCE(NULLIF(penanganan, ''), '') = '' THEN '' ELSE '\n' END, ?)),
+			tanggal_proses = COALESCE(tanggal_proses, NOW())
+		WHERE id_tiket = ?
+		LIMIT 1
+	`, reconfigNote, input.IDTiket); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal menyimpan catatan reconfig", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+
+	if err := tx.Commit(); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal menyimpan reconfig perubahan layanan", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+
+	utils.Success(w, "Reconfig perubahan layanan berhasil disimpan", map[string]interface{}{"id_tiket": input.IDTiket})
+}
+
+func (c *TiketProsesController) markPerubahanVendorDone(ctx context.Context, idTiket int, record map[string]interface{}, catatan string) error {
+	if idTiket <= 0 {
+		return fmt.Errorf("ID tiket tidak valid")
+	}
+	tx, err := c.App.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	jenis := strings.TrimSpace(strings.ToLower(asString(record["jenis_perubahan"])))
+	noteParts := []string{
+		"[PERUBAHAN_LAYANAN_VENDOR_DONE]",
+		"Proses perubahan vendor " + perubahanJenisLabel(jenis) + " disimpan.",
+	}
+	if strings.TrimSpace(catatan) != "" {
+		noteParts = append(noteParts, "Catatan: "+strings.TrimSpace(catatan))
+	}
+	perubahan := NewPerubahanLayananController(c.App)
+	radiusUpdated, radiusProfile, err := perubahan.syncSohoTIFRadiusForPerubahanTx(ctx, tx, record)
+	if err != nil {
+		return err
+	}
+	if radiusUpdated {
+		noteParts = append(noteParts, "Radius SOHO disesuaikan ke profil: "+textValueForTicket(radiusProfile))
+	}
+	note := strings.Join(noteParts, "\n")
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE tb_tiket
+		SET masalah = COALESCE(NULLIF(masalah, ''), isi_tiket, judul_tiket),
+			penanganan = TRIM(CONCAT(COALESCE(NULLIF(penanganan, ''), ''), CASE WHEN COALESCE(NULLIF(penanganan, ''), '') = '' THEN '' ELSE '\n' END, ?)),
+			tanggal_proses = COALESCE(tanggal_proses, NOW())
+		WHERE id_tiket = ?
+		LIMIT 1
+	`, note, idTiket); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (c *TiketProsesController) SohoActivationOptions(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		utils.Error(w, http.StatusMethodNotAllowed, "Method tidak diizinkan", nil)
+		return
+	}
+	user := utils.CurrentUser(r)
+	if user == nil || user.ID <= 0 {
+		utils.Error(w, http.StatusUnauthorized, "Token login tidak valid", nil)
+		return
+	}
+	if err := utils.RequireAccessKey(r.Context(), c.App.DB, user, "action.work-order.activate"); err != nil {
+		utils.Error(w, http.StatusForbidden, err.Error(), nil)
+		return
+	}
+	if err := utils.EnsureTicketTable(r.Context(), c.App.DB); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal menyiapkan tabel tiket", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	if err := utils.EnsureCorporateCustomerExtras(r.Context(), c.App.DB); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal menyiapkan tabel pelanggan dedicated", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	if err := utils.EnsureSohoTable(r.Context(), c.App.DB); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal menyiapkan tabel Soho", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+
+	idKeluhan := parseInt(firstNonEmpty(r.URL.Query().Get("id_tiket"), r.URL.Query().Get("id_keluhan")), 0)
+	mikrotikID := strings.TrimSpace(r.URL.Query().Get("mikrotik"))
+	if idKeluhan <= 0 {
+		utils.Error(w, http.StatusBadRequest, "ID tiket tidak valid", nil)
+		return
+	}
+
+	ticket, err := c.findTicketByID(r.Context(), idKeluhan)
+	if err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal membaca tiket proses", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	if ticket == nil || strings.ToLower(strings.TrimSpace(asString(ticket["status_tiket"]))) != "proses" {
+		utils.Error(w, http.StatusNotFound, "Tiket proses tidak ditemukan", nil)
+		return
+	}
+	isSoho := strings.ToLower(strings.TrimSpace(asString(ticket["referensi_tipe"]))) == "soho" || strings.TrimSpace(asString(ticket["id_soho"])) != ""
+	if !isSoho {
+		utils.Error(w, http.StatusBadRequest, "Tiket ini bukan SOHO", nil)
+		return
+	}
+	if strings.TrimSpace(user.Perusahaan) != "" && strings.TrimSpace(asString(ticket["perusahaan"])) != strings.TrimSpace(user.Perusahaan) {
+		utils.Error(w, http.StatusForbidden, "Anda tidak memiliki akses ke tiket ini", nil)
+		return
+	}
+	scope := normalizeScope(utils.CurrentScopeForMenu(r.Context(), c.App.DB, user, "page.tiket-proses", "wo_proses"))
+	if strings.TrimSpace(asString(ticket["cabang"])) != "" && !salesScopeBranchAllowed(user, scope, asString(ticket["cabang"])) {
+		utils.Error(w, http.StatusForbidden, "Anda tidak memiliki akses ke cabang tiket ini", nil)
+		return
+	}
+	if !salesScopeAllowsRecord(scope, user, asString(ticket["marketing"]), asString(ticket["teknisi_id"])) {
+		utils.Error(w, http.StatusForbidden, "Anda tidak memiliki akses ke tiket ini", nil)
+		return
+	}
+
+	cabang := strings.TrimSpace(asString(ticket["cabang"]))
+	mikrotikRows, err := c.App.DB.QueryContext(r.Context(), `
+		SELECT id_mikrotik, nama_mikrotik
+		FROM tbl_mikrotik
+		WHERE na = '0' AND cabang = ?
+		ORDER BY nama_mikrotik ASC
+	`, cabang)
+	if err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal mengambil daftar mikrotik", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	defer mikrotikRows.Close()
+	mikrotikList := make([]map[string]interface{}, 0)
+	for mikrotikRows.Next() {
+		var id, nama string
+		if err := mikrotikRows.Scan(&id, &nama); err != nil {
+			utils.Error(w, http.StatusInternalServerError, "Gagal membaca daftar mikrotik", map[string]interface{}{"detail": err.Error()})
+			return
+		}
+		mikrotikList = append(mikrotikList, map[string]interface{}{"id": id, "nama": nama})
+	}
+
+	profilQuery := `
+		SELECT id_profile, nama_profil
+		FROM mikrotik_profil
+		WHERE na = '0' AND cabang = ?
+	`
+	profilArgs := []interface{}{cabang}
+	if mikrotikID != "" {
+		profilQuery += " AND mikrotik = ?"
+		profilArgs = append(profilArgs, mikrotikID)
+	}
+	profilQuery += " ORDER BY nama_profil ASC"
+	profilRows, err := c.App.DB.QueryContext(r.Context(), profilQuery, profilArgs...)
+	if err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal mengambil daftar profil", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	defer profilRows.Close()
+	profilList := make([]map[string]interface{}, 0)
+	for profilRows.Next() {
+		var id, nama string
+		if err := profilRows.Scan(&id, &nama); err != nil {
+			utils.Error(w, http.StatusInternalServerError, "Gagal membaca daftar profil", map[string]interface{}{"detail": err.Error()})
+			return
+		}
+		profilList = append(profilList, map[string]interface{}{"id": id, "nama": nama, "value": nama})
+	}
+
+	utils.Success(w, "Opsi aktivasi SOHO", map[string]interface{}{
+		"customer": map[string]interface{}{
+			"id_pelanggan":   asString(ticket["id_pelanggan"]),
+			"nama_pelanggan": firstNonEmpty(asString(ticket["nama_pelanggan"]), asString(ticket["judul_tiket"])),
+			"nama_paket":     asString(ticket["nama_paket"]),
+		},
+		"mikrotikList": mikrotikList,
+		"profilList":   profilList,
+	})
+}
+
+func (c *TiketProsesController) CorporateActivationOptions(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		utils.Error(w, http.StatusMethodNotAllowed, "Method tidak diizinkan", nil)
+		return
+	}
+	user := utils.CurrentUser(r)
+	if user == nil || user.ID <= 0 {
+		utils.Error(w, http.StatusUnauthorized, "Token login tidak valid", nil)
+		return
+	}
+	if err := utils.RequireAccessKey(r.Context(), c.App.DB, user, "action.work-order.activate"); err != nil {
+		utils.Error(w, http.StatusForbidden, err.Error(), nil)
+		return
+	}
+	if err := utils.EnsureTicketTable(r.Context(), c.App.DB); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal menyiapkan tabel tiket", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	if err := utils.EnsureCorporateCustomerExtras(r.Context(), c.App.DB); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal menyiapkan tabel pelanggan dedicated", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+
+	idKeluhan := parseInt(firstNonEmpty(r.URL.Query().Get("id_tiket"), r.URL.Query().Get("id_keluhan")), 0)
+	if idKeluhan <= 0 {
+		utils.Error(w, http.StatusBadRequest, "ID tiket tidak valid", nil)
+		return
+	}
+
+	ticket, err := c.findTicketByID(r.Context(), idKeluhan)
+	if err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal membaca tiket proses", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	if ticket == nil || strings.ToLower(strings.TrimSpace(asString(ticket["status_tiket"]))) != "proses" {
+		utils.Error(w, http.StatusNotFound, "Tiket proses tidak ditemukan", nil)
+		return
+	}
+	if strings.ToLower(strings.TrimSpace(asString(ticket["kategori_tiket"]))) != "corporate" {
+		utils.Error(w, http.StatusBadRequest, "Tiket ini bukan Dedicated", nil)
+		return
+	}
+	if strings.TrimSpace(user.Perusahaan) != "" && strings.TrimSpace(asString(ticket["perusahaan"])) != strings.TrimSpace(user.Perusahaan) {
+		utils.Error(w, http.StatusForbidden, "Anda tidak memiliki akses ke tiket ini", nil)
+		return
+	}
+	scope := normalizeScope(utils.CurrentScopeForMenu(r.Context(), c.App.DB, user, "page.tiket-proses", "wo_proses"))
+	if strings.TrimSpace(asString(ticket["cabang"])) != "" && !salesScopeBranchAllowed(user, scope, asString(ticket["cabang"])) {
+		utils.Error(w, http.StatusForbidden, "Anda tidak memiliki akses ke cabang tiket ini", nil)
+		return
+	}
+	if !salesScopeAllowsRecord(scope, user, asString(ticket["marketing"]), asString(ticket["teknisi_id"])) {
+		utils.Error(w, http.StatusForbidden, "Anda tidak memiliki akses ke tiket ini", nil)
+		return
+	}
+
+	cabang := strings.TrimSpace(asString(ticket["cabang"]))
+	mikrotikRows, err := c.App.DB.QueryContext(r.Context(), `
+		SELECT id_mikrotik, nama_mikrotik
+		FROM tbl_mikrotik
+		WHERE na = '0' AND cabang = ?
+		ORDER BY nama_mikrotik ASC
+	`, cabang)
+	if err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal mengambil daftar mikrotik", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	defer mikrotikRows.Close()
+	mikrotikList := make([]map[string]interface{}, 0)
+	for mikrotikRows.Next() {
+		var id, nama string
+		if err := mikrotikRows.Scan(&id, &nama); err != nil {
+			utils.Error(w, http.StatusInternalServerError, "Gagal membaca daftar mikrotik", map[string]interface{}{"detail": err.Error()})
+			return
+		}
+		mikrotikList = append(mikrotikList, map[string]interface{}{"id": id, "nama": nama})
+	}
+
+	utils.Success(w, "Opsi aktivasi Dedicated", map[string]interface{}{
+		"customer": map[string]interface{}{
+			"id_pelanggan":   asString(ticket["id_pelanggan"]),
+			"nama_pelanggan": firstNonEmpty(asString(ticket["nama_pelanggan"]), asString(ticket["judul_tiket"])),
+			"nama_paket":     asString(ticket["nama_paket"]),
+		},
+		"mikrotikList": mikrotikList,
+		"profilList":   []map[string]interface{}{},
+	})
+}
+
+func (c *TiketProsesController) Close(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		utils.Error(w, http.StatusMethodNotAllowed, "Method tidak diizinkan", nil)
+		return
+	}
+	user := utils.CurrentUser(r)
+	if user == nil || user.ID <= 0 {
+		utils.Error(w, http.StatusUnauthorized, "Token login tidak valid", nil)
+		return
+	}
+	if err := utils.EnsureTicketTable(r.Context(), c.App.DB); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal menyiapkan tabel tiket", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	if err := utils.EnsureCorporateCustomerExtras(r.Context(), c.App.DB); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal menyiapkan tabel pelanggan dedicated", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	if err := utils.EnsureSohoTable(r.Context(), c.App.DB); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal menyiapkan tabel Soho", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	if err := r.ParseMultipartForm(32 << 20); err != nil {
+		utils.Error(w, http.StatusBadRequest, "Body form tidak valid", nil)
+		return
+	}
+
+	idKeluhan := parseInt(r.FormValue("id_keluhan"), 0)
+	masalah := strings.TrimSpace(r.FormValue("masalah"))
+	penanganan := strings.TrimSpace(r.FormValue("penanganan"))
+	if idKeluhan <= 0 {
+		utils.Error(w, http.StatusBadRequest, "ID tiket tidak valid", nil)
+		return
+	}
+
+	ticket, err := c.findTicketByID(r.Context(), idKeluhan)
+	if err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal membaca tiket proses", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	if ticket == nil || strings.ToLower(strings.TrimSpace(asString(ticket["status_tiket"]))) != "proses" {
+		utils.Error(w, http.StatusNotFound, "Tiket proses tidak ditemukan", nil)
+		return
+	}
+	if strings.TrimSpace(user.Perusahaan) != "" && strings.TrimSpace(asString(ticket["perusahaan"])) != strings.TrimSpace(user.Perusahaan) {
+		utils.Error(w, http.StatusForbidden, "Anda tidak memiliki akses ke tiket ini", nil)
+		return
+	}
+	scope := normalizeScope(utils.CurrentScopeForMenu(r.Context(), c.App.DB, user, "page.tiket-proses", "wo_proses"))
+	if strings.TrimSpace(asString(ticket["cabang"])) != "" && !salesScopeBranchAllowed(user, scope, asString(ticket["cabang"])) {
+		utils.Error(w, http.StatusForbidden, "Anda tidak memiliki akses ke cabang tiket ini", nil)
+		return
+	}
+	if !salesScopeAllowsRecord(scope, user, asString(ticket["marketing"]), asString(ticket["teknisi_id"])) {
+		utils.Error(w, http.StatusForbidden, "Anda tidak memiliki akses ke tiket ini", nil)
+		return
+	}
+
+	helper := NewTiketBaruController(c.App)
+	kategori := strings.ToLower(strings.TrimSpace(asString(ticket["kategori_tiket"])))
+	approvalStatus := strings.ToLower(strings.TrimSpace(asString(ticket["approval_status"])))
+	teknisiID := asString(ticket["teknisi_id"])
+	isPerubahanLayanan := strings.EqualFold(strings.TrimSpace(asString(ticket["referensi_tipe"])), "perubahan_layanan")
+	isSoho := strings.ToLower(strings.TrimSpace(asString(ticket["referensi_tipe"]))) == "soho" || strings.TrimSpace(asString(ticket["id_soho"])) != ""
+	isCorporate := kategori == "corporate" && !isSoho
+	finalClose := strings.EqualFold(strings.TrimSpace(r.FormValue("final_close")), "1") ||
+		strings.EqualFold(strings.TrimSpace(r.FormValue("final_close")), "true")
+	if kategori == "ikr" {
+		utils.Error(w, http.StatusBadRequest, "Tiket kategori ini mengikuti proses otomatis sistem", nil)
+		return
+	}
+	if (isSoho || isCorporate) && !isPerubahanLayanan && !finalClose {
+		if approvalStatus == "menunggu" {
+			utils.Error(w, http.StatusBadRequest, "Tiket ini sedang menunggu approval", nil)
+			return
+		}
+		if err := utils.RequireAccessKey(r.Context(), c.App.DB, user, "action.work-order.activate"); err != nil {
+			utils.Error(w, http.StatusForbidden, err.Error(), nil)
+			return
+		}
+	} else if !helper.canCloseTiketBaru(r.Context(), user, approvalStatus, teknisiID) {
+		utils.Error(w, http.StatusForbidden, "Anda tidak memiliki akses menutup tiket ini", nil)
+		return
+	}
+	if isSoho && !isPerubahanLayanan {
+		c.closeSohoActivation(w, r, user, ticket, idKeluhan)
+		return
+	}
+	if isCorporate && !isPerubahanLayanan {
+		c.closeCorporateActivation(w, r, user, ticket, idKeluhan)
+		return
+	}
+	if approvalStatus == "menunggu" {
+		utils.Error(w, http.StatusBadRequest, "Tiket ini sedang menunggu approval", nil)
+		return
+	}
+	if kategori == "gangguan" && masalah == "" {
+		utils.Error(w, http.StatusBadRequest, "Masalah wajib diisi untuk tiket gangguan", nil)
+		return
+	}
+	if masalah == "" {
+		masalah = firstNonEmpty(
+			asString(ticket["isi_tiket"]),
+			asString(ticket["judul_tiket"]),
+		)
+	}
+	if penanganan == "" {
+		message := "Penanganan wajib diisi"
+		if kategori == "corporate" {
+			message = "Hasil aktivasi / penanganan wajib diisi untuk tiket corporate"
+		} else if kategori == "lainnya" {
+			message = "Penyelesaian tiket wajib diisi"
+		}
+		utils.Error(w, http.StatusBadRequest, message, nil)
+		return
+	}
+
+	files := r.MultipartForm.File["eviden"]
+	if len(files) == 0 {
+		utils.Error(w, http.StatusBadRequest, "Eviden gambar wajib diisi", nil)
+		return
+	}
+
+	savedFiles := make([]string, 0)
+	for _, header := range files {
+		if header == nil || strings.TrimSpace(header.Filename) == "" {
+			continue
+		}
+		file, err := header.Open()
+		if err != nil {
+			utils.Error(w, http.StatusBadRequest, "Gagal membaca file eviden", map[string]interface{}{"detail": err.Error()})
+			return
+		}
+		result, uploadErr := utils.UploadToRemoteStorage(utils.RemoteUploadConfig{
+			Category: "eviden",
+			Endpoint: c.App.Config.UploadEvidEndpoint,
+			BaseURL:  c.App.Config.UploadEvidBaseURL,
+			Token:    c.App.Config.UploadEvidToken,
+		}, file, header, "tiket", strconv.Itoa(idKeluhan), "tiket_eviden")
+		file.Close()
+		if uploadErr != nil {
+			utils.Error(w, http.StatusBadRequest, "Upload eviden gagal", map[string]interface{}{"detail": uploadErr.Error()})
+			return
+		}
+		if result != nil && strings.TrimSpace(result.Path) != "" {
+			savedFiles = append(savedFiles, strings.TrimSpace(result.Path))
+		}
+	}
+	if len(savedFiles) == 0 {
+		utils.Error(w, http.StatusBadRequest, "Eviden gambar wajib diisi", nil)
+		return
+	}
+	gambarJSON, _ := json.Marshal(savedFiles)
+
+	if _, err := c.App.DB.ExecContext(r.Context(), `
+		UPDATE tb_tiket
+		SET status_tiket = 'proses',
+			approval_status = 'menunggu',
+			approval_by = NULL,
+			approval_at = NULL,
+			masalah = ?,
+			penanganan = ?,
+			gambar = ?,
+			tanggal_proses = COALESCE(tanggal_proses, NOW()),
+			tanggal_selesai = NULL
+		WHERE id_tiket = ?
+		LIMIT 1
+	`, masalah, penanganan, string(gambarJSON), idKeluhan); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal submit tiket untuk approval", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+
+	audit := utils.NewAuditLogEntry(r, "tiket-proses", "submit-eviden", "tiket", fmt.Sprintf("%d", idKeluhan), "Tiket dikirim untuk approval")
+	audit.ModuleLabel = "Tiket Proses"
+	audit.ActionLabel = "Submit Eviden Tiket"
+	audit.OldData = map[string]interface{}{
+		"status_tiket":    asString(ticket["status_tiket"]),
+		"approval_status": asString(ticket["approval_status"]),
+	}
+	audit.NewData = map[string]interface{}{
+		"status_tiket":    "proses",
+		"approval_status": "menunggu",
+		"nomor_tiket":     asString(ticket["nomor_tiket"]),
+		"id_pelanggan":    asString(ticket["id_pelanggan"]),
+		"kategori":        asString(ticket["kategori_tiket"]),
+		"jumlah_eviden":   len(savedFiles),
+	}
+	_ = utils.InsertAuditLog(r.Context(), c.App.DB, audit)
+	utils.Success(w, "Tiket berhasil dikirim untuk approval", map[string]interface{}{"id_keluhan": idKeluhan})
+}
+
+func (c *TiketProsesController) closeCorporateActivation(w http.ResponseWriter, r *http.Request, user *models.User, ticket map[string]interface{}, idKeluhan int) {
+	finalClose := strings.EqualFold(strings.TrimSpace(r.FormValue("final_close")), "1") ||
+		strings.EqualFold(strings.TrimSpace(r.FormValue("final_close")), "true")
+	if finalClose {
+		c.finalizeCorporateTiket(w, r, user, ticket, idKeluhan)
+		return
+	}
+
+	idPelanggan := strings.TrimSpace(asString(ticket["id_pelanggan"]))
+	if idPelanggan == "" {
+		utils.Error(w, http.StatusBadRequest, "ID pelanggan Dedicated tidak valid", nil)
+		return
+	}
+
+	mikrotikCorporate := firstNonEmpty(r.FormValue("mikrotik"), asString(ticket["mikrotik"]))
+	svlan := strings.TrimSpace(r.FormValue("svlan"))
+	cvlan := strings.TrimSpace(r.FormValue("cvlan"))
+	oltVendor := strings.TrimSpace(r.FormValue("olt_vendor"))
+	snOnt := strings.ToUpper(strings.TrimSpace(r.FormValue("sn_ont")))
+	tglAktif := strings.TrimSpace(r.FormValue("tgl_aktif"))
+	jatuhTempo := strings.TrimSpace(r.FormValue("jatuh_tempo"))
+	vendorLayanan := strings.TrimSpace(asString(ticket["vendor_layanan"]))
+	needsTIFFields := utils.IsTIFVendor(vendorLayanan)
+
+	required := map[string]string{
+		"mikrotik":    mikrotikCorporate,
+		"cvlan":       cvlan,
+		"tgl_aktif":   tglAktif,
+		"jatuh_tempo": jatuhTempo,
+	}
+	if needsTIFFields {
+		required["svlan"] = svlan
+		required["olt_vendor"] = oltVendor
+		required["sn_ont"] = snOnt
+	}
+	for field, value := range required {
+		if strings.TrimSpace(value) == "" {
+			utils.Error(w, http.StatusBadRequest, "Data aktivasi Dedicated belum lengkap", map[string]interface{}{"field": field})
+			return
+		}
+	}
+
+	if _, err := time.Parse("2006-01-02", tglAktif); err != nil {
+		utils.Error(w, http.StatusBadRequest, "Tanggal aktif tidak valid", nil)
+		return
+	}
+	jatuhTempoInt := parseInt(jatuhTempo, 0)
+	if jatuhTempoInt < 1 || jatuhTempoInt > 31 {
+		utils.Error(w, http.StatusBadRequest, "Jatuh tempo wajib angka 1 sampai 31", nil)
+		return
+	}
+
+	tx, err := c.App.DB.BeginTx(r.Context(), nil)
+	if err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal memulai aktivasi Dedicated", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(r.Context(), `
+		UPDATE tb_pelanggan_corporate
+		SET mikrotik = ?,
+			svlan = ?,
+			cvlan = ?,
+			olt_vendor = ?,
+			sn_ont = ?,
+			tgl_aktif = ?,
+			jatuh_tempo = ?,
+			status_berlangganan = '-2'
+		WHERE id_pelanggan = ?
+		  AND COALESCE(na, '0') = '0'
+		LIMIT 1
+	`, mikrotikCorporate, svlan, cvlan, oltVendor, snOnt, tglAktif, fmt.Sprintf("%d", jatuhTempoInt), idPelanggan); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal menyimpan data aktivasi Dedicated", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+
+	penanganan := fmt.Sprintf("Data aktivasi Dedicated disimpan. Mikrotik: %s, CVLAN: %s", mikrotikCorporate, cvlan)
+	if needsTIFFields {
+		penanganan = fmt.Sprintf("%s, SVLAN: %s, OLT: %s, SN ONT: %s", penanganan, svlan, oltVendor, snOnt)
+	}
+	penanganan = fmt.Sprintf("%s, Tanggal aktif: %s, Jatuh tempo: %d. Tiket masih menunggu layanan benar-benar aktif.", penanganan, tglAktif, jatuhTempoInt)
+	if _, err := tx.ExecContext(r.Context(), `
+		UPDATE tb_tiket
+		SET masalah = COALESCE(NULLIF(masalah, ''), isi_tiket, judul_tiket),
+			penanganan = ?,
+			tanggal_proses = COALESCE(tanggal_proses, NOW()),
+			tanggal_selesai = NULL
+		WHERE id_tiket = ?
+		LIMIT 1
+	`, penanganan, idKeluhan); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal menyimpan catatan aktivasi Dedicated", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+
+	if err := tx.Commit(); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal menyimpan aktivasi Dedicated", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+
+	utils.Success(w, "Aktivasi Dedicated berhasil disimpan. Tiket masih proses sampai layanan benar-benar aktif.", map[string]interface{}{"id_keluhan": idKeluhan})
+}
+
+func (c *TiketProsesController) closeSohoActivation(w http.ResponseWriter, r *http.Request, user *models.User, ticket map[string]interface{}, idKeluhan int) {
+	finalClose := strings.EqualFold(strings.TrimSpace(r.FormValue("final_close")), "1") ||
+		strings.EqualFold(strings.TrimSpace(r.FormValue("final_close")), "true")
+	if finalClose {
+		c.finalizeSohoTiket(w, r, user, ticket, idKeluhan)
+		return
+	}
+
+	idSoho := strings.TrimSpace(asString(ticket["id_soho"]))
+	if idSoho == "" {
+		idSoho = strings.TrimSpace(asString(ticket["referensi_id"]))
+	}
+	if idSoho == "" {
+		utils.Error(w, http.StatusBadRequest, "ID Soho tidak valid", nil)
+		return
+	}
+
+	vendorLayanan := strings.TrimSpace(asString(ticket["vendor_layanan"]))
+	needsProviderPO := utils.NeedsProviderPO(vendorLayanan)
+	needsTIFFields := utils.IsTIFVendor(vendorLayanan)
+
+	idOrder := firstNonEmpty(r.FormValue("id_order"), asString(ticket["id_order"]), asString(ticket["nomor_po"]))
+	defaultDomain := ".Netsmile"
+	if needsTIFFields {
+		defaultDomain = ".NETSMILE"
+	}
+	domainLayanan := firstNonEmpty(r.FormValue("domain_layanan"), asString(ticket["domain_layanan"]), defaultDomain)
+	if needsTIFFields {
+		domainLayanan = strings.ToUpper(domainLayanan)
+	}
+	usernameLayanan := firstNonEmpty(r.FormValue("username_layanan"), asString(ticket["username_layanan"]))
+	passwordLayanan := firstNonEmpty(r.FormValue("password_layanan"), asString(ticket["password_layanan"]))
+	if needsTIFFields {
+		usernameLayanan = strings.TrimSpace(r.FormValue("username_layanan"))
+		passwordLayanan = strings.TrimSpace(r.FormValue("password_layanan"))
+	}
+	mikrotikSoho := firstNonEmpty(r.FormValue("mikrotik"), asString(ticket["mikrotik"]))
+	profilSoho := firstNonEmpty(r.FormValue("profil"), r.FormValue("profil_mikrotik"), asString(ticket["profil"]))
+	svlan := strings.TrimSpace(r.FormValue("svlan"))
+	cvlan := strings.TrimSpace(r.FormValue("cvlan"))
+	oltVendor := strings.TrimSpace(r.FormValue("olt_vendor"))
+	snOnt := strings.ToUpper(strings.TrimSpace(r.FormValue("sn_ont")))
+	tglAktif := strings.TrimSpace(r.FormValue("tgl_aktif"))
+	jatuhTempo := strings.TrimSpace(r.FormValue("jatuh_tempo"))
+	if needsTIFFields {
+		if svlan == "" {
+			svlan = "3090"
+		}
+		if cvlan == "" {
+			cvlan = "1490"
+		}
+	}
+
+	if usernameLayanan == "" && !needsTIFFields {
+		usernameSource := firstNonEmpty(asString(ticket["id_pelanggan"]), idSoho)
+		if usernameSource != "" && domainLayanan != "" {
+			usernameLayanan = usernameSource + domainLayanan
+		}
+	}
+	if passwordLayanan == "" && !needsTIFFields {
+		generatedPassword, err := randomSohoNumericPassword(9)
+		if err != nil {
+			utils.Error(w, http.StatusInternalServerError, "Gagal membuat password layanan SOHO", map[string]interface{}{"detail": err.Error()})
+			return
+		}
+		passwordLayanan = generatedPassword
+	}
+	if needsTIFFields && usernameLayanan != "" && domainLayanan != "" && !strings.HasSuffix(strings.ToUpper(usernameLayanan), strings.ToUpper(domainLayanan)) {
+		usernameLayanan = strings.TrimSpace(strings.Split(usernameLayanan, ".")[0]) + domainLayanan
+	}
+
+	required := map[string]string{
+		"id_order":         idOrder,
+		"domain_layanan":   domainLayanan,
+		"username_layanan": usernameLayanan,
+		"password_layanan": passwordLayanan,
+		"mikrotik":         mikrotikSoho,
+		"profil":           profilSoho,
+		"cvlan":            cvlan,
+		"tgl_aktif":        tglAktif,
+		"jatuh_tempo":      jatuhTempo,
+	}
+	if needsTIFFields {
+		required["svlan"] = svlan
+		required["olt_vendor"] = oltVendor
+		required["sn_ont"] = snOnt
+	}
+	for field, value := range required {
+		if value == "" {
+			utils.Error(w, http.StatusBadRequest, "Data aktivasi provider belum lengkap", map[string]interface{}{"field": field})
+			return
+		}
+	}
+	var profilValue string
+	if err := c.App.DB.QueryRowContext(r.Context(), `
+		SELECT nama_profil
+		FROM mikrotik_profil
+		WHERE na = '0'
+		  AND cabang = ?
+		  AND mikrotik = ?
+		  AND (id_profile = ? OR nama_profil = ?)
+		ORDER BY id_profile ASC
+		LIMIT 1
+	`, strings.TrimSpace(asString(ticket["cabang"])), mikrotikSoho, profilSoho, profilSoho).Scan(&profilValue); err != nil {
+		if err == sql.ErrNoRows {
+			utils.Error(w, http.StatusUnprocessableEntity, "Profil Mikrotik tidak valid untuk cabang dan Mikrotik yang dipilih", nil)
+			return
+		}
+		utils.Error(w, http.StatusInternalServerError, "Gagal memvalidasi Profil Mikrotik", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	profilSoho = strings.TrimSpace(profilValue)
+	if profilSoho == "" {
+		utils.Error(w, http.StatusUnprocessableEntity, "Profil Mikrotik tidak valid untuk cabang dan Mikrotik yang dipilih", nil)
+		return
+	}
+	if _, err := time.Parse("2006-01-02", tglAktif); err != nil {
+		utils.Error(w, http.StatusBadRequest, "Tanggal aktif tidak valid", nil)
+		return
+	}
+	jatuhTempoInt := parseInt(jatuhTempo, 0)
+	if jatuhTempoInt < 1 || jatuhTempoInt > 31 {
+		utils.Error(w, http.StatusBadRequest, "Jatuh tempo wajib angka 1 sampai 31", nil)
+		return
+	}
+	if needsProviderPO && strings.TrimSpace(asString(ticket["nomor_po"])) == "" {
+		utils.Error(w, http.StatusBadRequest, "PO Provider belum dicetak", nil)
+		return
+	}
+
+	tx, err := c.App.DB.BeginTx(r.Context(), nil)
+	if err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal memulai aktivasi Soho", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(r.Context(), `
+		UPDATE tb_pelanggan_soho
+		SET id_order = ?,
+			domain_layanan = ?,
+			username_layanan = ?,
+			password_layanan = ?,
+			mikrotik = ?,
+			profil = ?,
+			svlan = ?,
+			cvlan = ?,
+			olt_vendor = ?,
+			sn_ont = ?,
+			tgl_aktif = ?,
+			jatuh_tempo = ?
+		WHERE id_soho = ?
+		  AND COALESCE(na, '0') = '0'
+		LIMIT 1
+	`, idOrder, domainLayanan, usernameLayanan, passwordLayanan, mikrotikSoho, profilSoho, svlan, cvlan, oltVendor, snOnt, tglAktif, fmt.Sprintf("%d", jatuhTempoInt), idSoho); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal menyimpan data aktivasi Soho", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+
+	if err := utils.RadiusUpsertCleartextPassword(r.Context(), usernameLayanan, passwordLayanan); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal membuat user radius SOHO", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	if err := utils.RadiusUpsertMikrotikGroup(r.Context(), usernameLayanan, profilSoho); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal menyimpan profil radius SOHO", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+
+	penanganan := fmt.Sprintf("Data aktivasi Soho disimpan. ID Order: %s, Domain: %s, Username: %s, Mikrotik: %s, Profil: %s, CVLAN: %s", idOrder, domainLayanan, usernameLayanan, mikrotikSoho, profilSoho, cvlan)
+	if needsTIFFields {
+		penanganan = fmt.Sprintf("%s, SVLAN: %s, OLT: %s, SN ONT: %s", penanganan, svlan, oltVendor, snOnt)
+	}
+	penanganan = fmt.Sprintf("%s, Jatuh tempo: %d. Radius berhasil dibuat. Tiket masih menunggu layanan benar-benar aktif.", penanganan, jatuhTempoInt)
+	if _, err := tx.ExecContext(r.Context(), `
+		UPDATE tb_tiket
+		SET masalah = COALESCE(NULLIF(masalah, ''), isi_tiket, judul_tiket),
+			penanganan = ?,
+			tanggal_proses = COALESCE(tanggal_proses, NOW()),
+			tanggal_selesai = NULL
+		WHERE id_tiket = ?
+		LIMIT 1
+	`, penanganan, idKeluhan); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal menyimpan catatan aktivasi Soho", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+
+	if err := tx.Commit(); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal menyimpan aktivasi Soho", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+
+	vendorMessage := buildSohoVendorActivationMessage(map[string]string{
+		"id_order":         idOrder,
+		"domain_layanan":   domainLayanan,
+		"username_layanan": usernameLayanan,
+		"password_layanan": passwordLayanan,
+		"svlan":            svlan,
+		"cvlan":            cvlan,
+		"olt_vendor":       oltVendor,
+		"sn_ont":           snOnt,
+		"vendor_layanan":   vendorLayanan,
+		"nama_paket":       asString(ticket["nama_paket"]),
+		"alamat":           asString(ticket["alamat"]),
+	})
+	utils.Success(w, "Aktivasi Soho berhasil disimpan. Tiket masih proses sampai layanan benar-benar aktif.", map[string]interface{}{"id_keluhan": idKeluhan, "vendor_message": vendorMessage})
+}
+
+func buildSohoVendorActivationMessage(data map[string]string) string {
+	speedMbps := extractSohoPackageMbps(data["nama_paket"])
+	bwDown := "-"
+	bwUp := "-"
+	if speedMbps > 0 {
+		down := int(math.Round(speedMbps * 1024 * 1.1))
+		up := int(math.Round(float64(down) / 4))
+		bwDown = fmt.Sprintf("DOWN-%dKB0", down)
+		bwUp = fmt.Sprintf("UP-%dKB0", up)
+	}
+	lines := []string{
+		"Moban create radius rekan",
+		"",
+		fmt.Sprintf("Order ID %s", strings.TrimSpace(data["id_order"])),
+		fmt.Sprintf("Domain   %s", strings.TrimSpace(data["domain_layanan"])),
+		fmt.Sprintf("Username   %s", strings.TrimSpace(data["username_layanan"])),
+		fmt.Sprintf("Password   %s", strings.TrimSpace(data["password_layanan"])),
+	}
+	if utils.IsTIFVendor(data["vendor_layanan"]) {
+		lines = append(lines,
+			fmt.Sprintf("SVLAN   %s", strings.TrimSpace(data["svlan"])),
+			fmt.Sprintf("CVLAN   %s", strings.TrimSpace(data["cvlan"])),
+			fmt.Sprintf("OLT %s", strings.TrimSpace(data["olt_vendor"])),
+			fmt.Sprintf("SN   %s", strings.TrimSpace(data["sn_ont"])),
+		)
+	} else {
+		lines = append(lines, fmt.Sprintf("CVLAN   %s", strings.TrimSpace(data["cvlan"])))
+	}
+	lines = append(lines,
+		fmt.Sprintf("BW UP %s", bwUp),
+		fmt.Sprintf("BW DOWN %s", bwDown),
+		"",
+		strings.TrimSpace(data["alamat"]),
+	)
+	return strings.Join(lines, "\n")
+}
+
+func extractSohoPackageMbps(paket string) float64 {
+	paket = strings.TrimSpace(paket)
+	if paket == "" {
+		return 0
+	}
+	speedPattern := regexp.MustCompile(`(?i)(\d+(?:[.,]\d+)?)\s*(kbps|mbps|gbps)`)
+	match := speedPattern.FindStringSubmatch(paket)
+	if len(match) != 3 {
+		return 0
+	}
+	speed, err := strconv.ParseFloat(strings.ReplaceAll(match[1], ",", "."), 64)
+	if err != nil || speed <= 0 {
+		return 0
+	}
+	switch strings.ToLower(match[2]) {
+	case "kbps":
+		return speed / 1024
+	case "gbps":
+		return speed * 1024
+	default:
+		return speed
+	}
+}
+
+func (c *TiketProsesController) finalizeSohoTiket(w http.ResponseWriter, r *http.Request, user *models.User, ticket map[string]interface{}, idKeluhan int) {
+	idSoho := strings.TrimSpace(asString(ticket["id_soho"]))
+	if idSoho == "" {
+		idSoho = strings.TrimSpace(asString(ticket["referensi_id"]))
+	}
+	if idSoho == "" {
+		utils.Error(w, http.StatusBadRequest, "ID Soho tidak valid", nil)
+		return
+	}
+	vendorLayanan := strings.TrimSpace(asString(ticket["vendor_layanan"]))
+	needsProviderPO := utils.NeedsProviderPO(vendorLayanan)
+	needsTIFFields := utils.IsTIFVendor(vendorLayanan)
+	if needsProviderPO && strings.TrimSpace(asString(ticket["nomor_po"])) == "" {
+		utils.Error(w, http.StatusBadRequest, "PO Provider belum dicetak", nil)
+		return
+	}
+
+	required := map[string]string{
+		"id_order":         asString(ticket["id_order"]),
+		"domain_layanan":   asString(ticket["domain_layanan"]),
+		"username_layanan": asString(ticket["username_layanan"]),
+		"password_layanan": asString(ticket["password_layanan"]),
+		"mikrotik":         asString(ticket["mikrotik"]),
+		"profil":           asString(ticket["profil"]),
+		"cvlan":            asString(ticket["cvlan"]),
+		"tgl_aktif":        asString(ticket["tgl_aktif"]),
+		"jatuh_tempo":      asString(ticket["jatuh_tempo"]),
+	}
+	if needsTIFFields {
+		required["svlan"] = asString(ticket["svlan"])
+		required["olt_vendor"] = asString(ticket["olt_vendor"])
+		required["sn_ont"] = asString(ticket["sn_ont"])
+	}
+	for field, value := range required {
+		if strings.TrimSpace(value) == "" {
+			utils.Error(w, http.StatusBadRequest, "Data aktivasi SOHO belum lengkap", map[string]interface{}{"field": field})
+			return
+		}
+	}
+
+	jatuhTempoInt := parseInt(asString(ticket["jatuh_tempo"]), 0)
+	if jatuhTempoInt < 1 || jatuhTempoInt > 31 {
+		utils.Error(w, http.StatusBadRequest, "Jatuh tempo wajib angka 1 sampai 31", nil)
+		return
+	}
+	tglAktif, ok := normalizeTiketDateYMD(ticket["tgl_aktif"])
+	if !ok {
+		utils.Error(w, http.StatusBadRequest, "Tanggal aktif tidak valid", nil)
+		return
+	}
+
+	tx, err := c.App.DB.BeginTx(r.Context(), nil)
+	if err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal memulai close Tiket Soho", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(r.Context(), `
+		UPDATE tb_pelanggan_soho
+		SET status_psb = '1',
+			status_berlangganan = '0'
+		WHERE id_soho = ?
+		  AND COALESCE(na, '0') = '0'
+		LIMIT 1
+	`, idSoho); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal mengaktifkan pelanggan Soho", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+
+	penanganan := fmt.Sprintf("Close Tiket Soho. Layanan sudah aktif. ID Order: %s, Username: %s, Tanggal aktif: %s, Jatuh tempo: %d.", strings.TrimSpace(asString(ticket["id_order"])), strings.TrimSpace(asString(ticket["username_layanan"])), tglAktif, jatuhTempoInt)
+	if needsTIFFields {
+		penanganan = fmt.Sprintf("Close Tiket Soho. Layanan sudah aktif. ID Order: %s, Username: %s, SN ONT: %s, Tanggal aktif: %s, Jatuh tempo: %d.", strings.TrimSpace(asString(ticket["id_order"])), strings.TrimSpace(asString(ticket["username_layanan"])), strings.TrimSpace(asString(ticket["sn_ont"])), tglAktif, jatuhTempoInt)
+	}
+	if _, err := tx.ExecContext(r.Context(), `
+		UPDATE tb_tiket
+		SET status_tiket = 'selesai',
+			approval_status = 'disetujui',
+			approval_by = ?,
+			approval_at = NOW(),
+			masalah = COALESCE(NULLIF(masalah, ''), isi_tiket, judul_tiket),
+			penanganan = TRIM(CONCAT(COALESCE(NULLIF(penanganan, ''), ''), CASE WHEN COALESCE(NULLIF(penanganan, ''), '') = '' THEN '' ELSE '\n' END, ?)),
+			tanggal_proses = COALESCE(tanggal_proses, NOW()),
+			tanggal_selesai = NOW()
+		WHERE id_tiket = ?
+		LIMIT 1
+	`, fmt.Sprintf("%d", user.ID), penanganan, idKeluhan); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal close Tiket Soho", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+
+	if err := tx.Commit(); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal menyimpan close Tiket Soho", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+
+	utils.Success(w, "Tiket Soho berhasil diclose karena layanan sudah aktif", map[string]interface{}{"id_keluhan": idKeluhan})
+}
+
+func (c *TiketProsesController) finalizeCorporateTiket(w http.ResponseWriter, r *http.Request, user *models.User, ticket map[string]interface{}, idKeluhan int) {
+	idPelanggan := strings.TrimSpace(asString(ticket["id_pelanggan"]))
+	if idPelanggan == "" {
+		utils.Error(w, http.StatusBadRequest, "ID pelanggan Dedicated tidak valid", nil)
+		return
+	}
+	needsTIFFields := utils.IsTIFVendor(asString(ticket["vendor_layanan"]))
+	required := map[string]string{
+		"mikrotik":    asString(ticket["mikrotik"]),
+		"cvlan":       asString(ticket["cvlan"]),
+		"jatuh_tempo": asString(ticket["jatuh_tempo"]),
+	}
+	if needsTIFFields {
+		required["svlan"] = asString(ticket["svlan"])
+		required["olt_vendor"] = asString(ticket["olt_vendor"])
+		required["sn_ont"] = asString(ticket["sn_ont"])
+	}
+	for field, value := range required {
+		if strings.TrimSpace(value) == "" {
+			utils.Error(w, http.StatusBadRequest, "Data aktivasi Dedicated belum lengkap", map[string]interface{}{"field": field})
+			return
+		}
+	}
+
+	jatuhTempoInt := parseInt(asString(ticket["jatuh_tempo"]), 0)
+	if jatuhTempoInt < 1 || jatuhTempoInt > 31 {
+		utils.Error(w, http.StatusBadRequest, "Jatuh tempo wajib angka 1 sampai 31", nil)
+		return
+	}
+	tglAktif, ok := normalizeTiketDateYMD(ticket["tgl_aktif"])
+	if !ok {
+		tglAktif = "-"
+	}
+
+	tx, err := c.App.DB.BeginTx(r.Context(), nil)
+	if err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal memulai close Tiket Dedicated", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(r.Context(), `
+		UPDATE tb_pelanggan_corporate
+		SET status_berlangganan = '0'
+		WHERE id_pelanggan = ?
+		  AND COALESCE(na, '0') = '0'
+		LIMIT 1
+	`, idPelanggan); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal mengaktifkan pelanggan Dedicated", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+
+	penanganan := fmt.Sprintf("Close Tiket Dedicated. Layanan sudah aktif. CVLAN: %s, Tanggal aktif: %s, Jatuh tempo: %d.", strings.TrimSpace(asString(ticket["cvlan"])), tglAktif, jatuhTempoInt)
+	if needsTIFFields {
+		penanganan = fmt.Sprintf("Close Tiket Dedicated. Layanan sudah aktif. CVLAN: %s, SVLAN: %s, SN ONT: %s, Tanggal aktif: %s, Jatuh tempo: %d.", strings.TrimSpace(asString(ticket["cvlan"])), strings.TrimSpace(asString(ticket["svlan"])), strings.TrimSpace(asString(ticket["sn_ont"])), tglAktif, jatuhTempoInt)
+	}
+	if _, err := tx.ExecContext(r.Context(), `
+		UPDATE tb_tiket
+		SET status_tiket = 'selesai',
+			approval_status = 'disetujui',
+			approval_by = ?,
+			approval_at = NOW(),
+			masalah = COALESCE(NULLIF(masalah, ''), isi_tiket, judul_tiket),
+			penanganan = TRIM(CONCAT(COALESCE(NULLIF(penanganan, ''), ''), CASE WHEN COALESCE(NULLIF(penanganan, ''), '') = '' THEN '' ELSE '\n' END, ?)),
+			tanggal_proses = COALESCE(tanggal_proses, NOW()),
+			tanggal_selesai = NOW()
+		WHERE id_tiket = ?
+		LIMIT 1
+	`, fmt.Sprintf("%d", user.ID), penanganan, idKeluhan); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal close Tiket Dedicated", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+
+	if err := tx.Commit(); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal menyimpan close Tiket Dedicated", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+
+	utils.Success(w, "Tiket Dedicated berhasil diclose karena layanan sudah aktif", map[string]interface{}{"id_keluhan": idKeluhan})
+}
+
+func (c *TiketProsesController) buildTiketProsesWhere(ctx context.Context, user *models.User, search string, kategori string) ([]string, []interface{}, error) {
+	where := []string{
+		"COALESCE(t.na, '0') = '0'",
+		"t.status_tiket = 'proses'",
+	}
+	args := make([]interface{}, 0)
+
+	companyID := strings.TrimSpace(user.Perusahaan)
+	if companyID != "" {
+		where = append(where, "t.perusahaan = ?")
+		args = append(args, companyID)
+	}
+
+	scope := normalizeScope(utils.CurrentScopeForMenu(ctx, c.App.DB, user, "page.tiket-proses", "wo_proses"))
+	if scope == "none" {
+		where = append(where, "1 = 0")
+	}
+	branchIDs, allBranches := salesScopeBranchAccess(user, scope)
+	if !allBranches {
+		if len(branchIDs) == 0 {
+			where = append(where, "1 = 0")
+		} else {
+			placeholders := make([]string, 0, len(branchIDs))
+			for _, id := range branchIDs {
+				placeholders = append(placeholders, "?")
+				args = append(args, fmt.Sprintf("%d", id))
+			}
+			where = append(where, `(CONVERT(t.cabang USING utf8mb4) COLLATE utf8mb4_unicode_ci IN (`+strings.Join(placeholders, ",")+`))`)
+		}
+	}
+
+	if search != "" {
+		like := "%" + search + "%"
+		where = append(where, `(
+			CONVERT(COALESCE(t.nomor_tiket, '') USING utf8mb4) COLLATE utf8mb4_unicode_ci LIKE CONVERT(? USING utf8mb4) COLLATE utf8mb4_unicode_ci
+			OR CONVERT(COALESCE(t.id_pelanggan, '') USING utf8mb4) COLLATE utf8mb4_unicode_ci LIKE CONVERT(? USING utf8mb4) COLLATE utf8mb4_unicode_ci
+			OR CONVERT(COALESCE(t.judul_tiket, '') USING utf8mb4) COLLATE utf8mb4_unicode_ci LIKE CONVERT(? USING utf8mb4) COLLATE utf8mb4_unicode_ci
+			OR CONVERT(COALESCE(t.isi_tiket, '') USING utf8mb4) COLLATE utf8mb4_unicode_ci LIKE CONVERT(? USING utf8mb4) COLLATE utf8mb4_unicode_ci
+			OR CONVERT(COALESCE(r.nama_pelanggan, c.nama_pelanggan, t.nama_pelapor, '') USING utf8mb4) COLLATE utf8mb4_unicode_ci LIKE CONVERT(? USING utf8mb4) COLLATE utf8mb4_unicode_ci
+			OR CONVERT(COALESCE(t.teknisi_nama, '') USING utf8mb4) COLLATE utf8mb4_unicode_ci LIKE CONVERT(? USING utf8mb4) COLLATE utf8mb4_unicode_ci
+		)`)
+		args = append(args, like, like, like, like, like, like)
+	}
+
+	if kategori != "" && containsTicketString([]string{"gangguan", "ikr", "corporate", "lainnya"}, kategori) {
+		where = append(where, "t.kategori_tiket = ?")
+		args = append(args, kategori)
+	}
+
+	if scope == "own_marketing" {
+		where = append(where, `COALESCE(
+			CONVERT(r.marketing USING utf8mb4) COLLATE utf8mb4_unicode_ci,
+			CONVERT(c.marketing_id USING utf8mb4) COLLATE utf8mb4_unicode_ci,
+			CONVERT(s.marketing_id USING utf8mb4) COLLATE utf8mb4_unicode_ci
+		) = CONVERT(? USING utf8mb4) COLLATE utf8mb4_unicode_ci`)
+		args = append(args, fmt.Sprintf("%d", user.ID))
+	}
+	if scope == "own_teknisi" {
+		where = append(where, "(t.teknisi_id IS NULL OR TRIM(t.teknisi_id) = '' OR t.teknisi_id = '0' OR t.teknisi_id = ?)")
+		args = append(args, fmt.Sprintf("%d", user.ID))
+	}
+	return where, args, nil
+}
+
+func (c *TiketProsesController) canApproveTiketProses(user *models.User) bool {
+	helper := NewTiketBaruController(c.App)
+	if !helper.hasAccessKey(context.Background(), user, "action.tiket-proses.approve") {
+		return false
+	}
+	if utils.HasTicketManagerForUser(context.Background(), c.App.DB, user) {
+		return true
+	}
+	return utils.HasNOCActorForUser(context.Background(), c.App.DB, user)
+}
+
+func (c *TiketProsesController) ticketProsesRowAllowed(user *models.User, row map[string]interface{}) bool {
+	scope := normalizeScope(utils.CurrentScopeForMenu(context.Background(), c.App.DB, user, "page.tiket-proses", "wo_proses"))
+	if scope == "none" {
+		return false
+	}
+	branchIDs, allBranches := salesScopeBranchAccess(user, scope)
+	rawCabang := strings.TrimSpace(asString(row["cabang_raw"]))
+	if !allBranches {
+		if rawCabang == "" {
+			return false
+		}
+		allowed := false
+		for _, id := range branchIDs {
+			if rawCabang == fmt.Sprintf("%d", id) {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return false
+		}
+	}
+	if scope == "own_marketing" && strings.TrimSpace(asString(row["marketing"])) != fmt.Sprintf("%d", user.ID) {
+		return false
+	}
+	if scope == "own_teknisi" {
+		teknisiID := strings.TrimSpace(asString(row["teknisi_id"]))
+		if teknisiID != "" && teknisiID != "0" && teknisiID != fmt.Sprintf("%d", user.ID) {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *TiketProsesController) readTicketID(r *http.Request) (int, error) {
+	contentType := strings.ToLower(strings.TrimSpace(strings.Split(r.Header.Get("Content-Type"), ";")[0]))
+	if strings.Contains(contentType, "multipart/form-data") || strings.Contains(contentType, "application/x-www-form-urlencoded") {
+		if err := r.ParseForm(); err != nil {
+			return 0, err
+		}
+		return parseInt(r.FormValue("id_keluhan"), 0), nil
+	}
+	var payload map[string]interface{}
+	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+		return 0, err
+	}
+	return parseInt(fmt.Sprintf("%v", payload["id_keluhan"]), 0), nil
+}
+
+func (c *TiketProsesController) findTicketByID(ctx context.Context, idKeluhan int) (map[string]interface{}, error) {
+	helper := NewTiketBaruController(c.App)
+	items, err := helper.queryRowsAsMaps(ctx, `
+		SELECT
+			t.id_tiket,
+			t.id_pelanggan,
+			COALESCE(t.perusahaan, '') AS perusahaan,
+			t.kategori_tiket,
+			t.status_tiket,
+			COALESCE(pl.jenis_pelanggan, t.jenis_pelanggan, '') AS jenis_pelanggan,
+			COALESCE(t.referensi_tipe, '') AS referensi_tipe,
+			COALESCE(t.referensi_id, '') AS referensi_id,
+			COALESCE(t.approval_status, '') AS approval_status,
+			COALESCE(t.teknisi_id, '') AS teknisi_id,
+			COALESCE(t.cabang, '') AS cabang,
+			COALESCE(t.isi_tiket, '') AS isi_tiket,
+			COALESCE(t.judul_tiket, '') AS judul_tiket,
+			COALESCE(t.penanganan, '') AS penanganan,
+			COALESCE(r.marketing, c.marketing_id, s.marketing_id, '') AS marketing,
+			COALESCE(s.id_soho, '') AS id_soho,
+			COALESCE(c.nomor_po, s.nomor_po, '') AS nomor_po,
+			COALESCE(s.id_order, '') AS id_order,
+			COALESCE(c.vendor_layanan, s.vendor_layanan, '') AS vendor_layanan,
+			COALESCE(s.domain_layanan, '') AS domain_layanan,
+			COALESCE(s.username_layanan, '') AS username_layanan,
+			COALESCE(s.password_layanan, '') AS password_layanan,
+			COALESCE(c.mikrotik, s.mikrotik, '') AS mikrotik,
+			COALESCE(c.profil, s.profil, '') AS profil,
+			COALESCE(c.svlan, s.svlan, '') AS svlan,
+			COALESCE(c.cvlan, s.cvlan, '') AS cvlan,
+			COALESCE(c.olt_vendor, s.olt_vendor, '') AS olt_vendor,
+			COALESCE(c.sn_ont, s.sn_ont, '') AS sn_ont,
+			COALESCE(c.tgl_aktif, s.tgl_aktif, '') AS tgl_aktif,
+			COALESCE(c.jatuh_tempo, s.jatuh_tempo, '') AS jatuh_tempo,
+			COALESCE(r.paket, s.paket, '') AS paket_id,
+			COALESCE(rpk.nama_paket, spk.nama_paket, s.paket, CASE WHEN COALESCE(c.bandwith, 0) > 0 THEN CONCAT(c.bandwith, ' Mbps') ELSE '' END) AS nama_paket,
+			COALESCE(pl.jenis_perubahan, '') AS perubahan_jenis,
+			COALESCE(pl.paket_lama_label, '') AS perubahan_paket_lama_label,
+			COALESCE(pl.paket_baru_label, '') AS perubahan_paket_baru_label,
+			COALESCE(pl.odp_lama_label, '') AS perubahan_odp_lama_label,
+			COALESCE(pl.odp_baru_label, '') AS perubahan_odp_baru_label,
+			COALESCE(r.alamat, c.alamat, s.alamat, '') AS alamat
+		FROM tb_tiket t
+		LEFT JOIN tb_pelanggan r
+			ON CONVERT(r.id_pelanggan USING utf8mb4) COLLATE utf8mb4_unicode_ci
+			 = CONVERT(t.id_pelanggan USING utf8mb4) COLLATE utf8mb4_unicode_ci
+		LEFT JOIN tb_pelanggan_corporate c
+			ON CONVERT(c.id_pelanggan USING utf8mb4) COLLATE utf8mb4_unicode_ci
+			 = CONVERT(t.id_pelanggan USING utf8mb4) COLLATE utf8mb4_unicode_ci
+		LEFT JOIN tb_perubahan_layanan pl
+			ON CONVERT(pl.id_perubahan USING utf8mb4) COLLATE utf8mb4_unicode_ci = CONVERT(t.referensi_id USING utf8mb4) COLLATE utf8mb4_unicode_ci
+			AND COALESCE(t.referensi_tipe, '') = 'perubahan_layanan'
+			AND COALESCE(pl.na, '0') = '0'
+		LEFT JOIN tb_pelanggan_soho s
+			ON (
+				CONVERT(s.id_soho USING utf8mb4) COLLATE utf8mb4_unicode_ci = CONVERT(t.referensi_id USING utf8mb4) COLLATE utf8mb4_unicode_ci
+				OR CONVERT(s.id_pelanggan USING utf8mb4) COLLATE utf8mb4_unicode_ci = CONVERT(t.id_pelanggan USING utf8mb4) COLLATE utf8mb4_unicode_ci
+				OR (
+					COALESCE(t.referensi_tipe, '') = 'perubahan_layanan'
+					AND COALESCE(pl.jenis_pelanggan, '') = 'soho'
+					AND CONVERT(s.id_pelanggan USING utf8mb4) COLLATE utf8mb4_unicode_ci = CONVERT(pl.id_pelanggan USING utf8mb4) COLLATE utf8mb4_unicode_ci
+				)
+			)
+			AND COALESCE(s.na, '0') = '0'
+		LEFT JOIN tb_paket rpk
+			ON CONVERT(r.paket USING utf8mb4) COLLATE utf8mb4_unicode_ci
+			 = CONVERT(rpk.id_paket USING utf8mb4) COLLATE utf8mb4_unicode_ci
+		LEFT JOIN tb_paket spk
+			ON CONVERT(s.paket USING utf8mb4) COLLATE utf8mb4_unicode_ci
+			 = CONVERT(spk.id_paket USING utf8mb4) COLLATE utf8mb4_unicode_ci
+		WHERE t.id_tiket = ?
+		  AND COALESCE(t.na, '0') = '0'
+		LIMIT 1
+	`, idKeluhan)
+	if err != nil || len(items) == 0 {
+		return nil, err
+	}
+	return items[0], nil
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return strings.TrimSpace(value)
+		}
+	}
+	return ""
+}
+
+func normalizeTiketDateYMD(value interface{}) (string, bool) {
+	raw := strings.TrimSpace(asString(value))
+	if raw == "" {
+		return "", false
+	}
+	if len(raw) >= 10 && raw[4] == '-' && raw[7] == '-' {
+		datePart := raw[:10]
+		if _, err := time.Parse("2006-01-02", datePart); err == nil {
+			return datePart, true
+		}
+	}
+	for _, layout := range []string{
+		time.RFC3339,
+		"2006-01-02 15:04:05",
+		"2006-01-02 15:04:05 -0700 MST",
+		"02/01/2006",
+		"02-01-2006",
+	} {
+		if parsed, err := time.Parse(layout, raw); err == nil {
+			return parsed.Format("2006-01-02"), true
+		}
+	}
+	return "", false
+}
+
+func buildSohoPONumber(idPelanggan, idSoho string, now time.Time) string {
+	source := firstNonEmpty(idPelanggan, idSoho, now.Format("150405"))
+	var b strings.Builder
+	for _, r := range strings.ToUpper(source) {
+		if (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+		}
+	}
+	suffix := b.String()
+	if suffix == "" {
+		suffix = now.Format("150405")
+	}
+	if len(suffix) > 8 {
+		suffix = suffix[len(suffix)-8:]
+	}
+	return fmt.Sprintf("PO-NS-%s-%s", now.Format("20060102"), suffix)
+}
+
+func renderSohoPOHTML(w http.ResponseWriter, data map[string]interface{}) {
+	const page = `<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{.Title}}</title>
+  <style>
+    *{box-sizing:border-box} body{margin:0;background:#e5e7eb;color:#0f172a;font-family:Arial,Helvetica,sans-serif}
+    .sheet{width:210mm;min-height:297mm;max-width:calc(100vw - 28px);margin:18px auto;background:#fff;border:1px solid #cbd5e1;border-radius:10px;padding:26px 34px;box-shadow:0 18px 45px rgba(15,23,42,.12)}
+    .head{display:flex;align-items:flex-start;justify-content:space-between;gap:24px;border-bottom:2px solid #0f172a;padding-bottom:12px;margin-bottom:16px}.logo{width:96px;height:auto;object-fit:contain}.doc-title{text-align:right}.doc-title h1{font-size:23px;line-height:1.1;margin:0;text-transform:uppercase}.doc-no{font-size:12px;color:#475569;margin-top:6px}
+    .po-meta,.po-items{width:100%;border-collapse:collapse;font-size:12px;color:#0f172a}.po-meta{margin-top:22mm;margin-bottom:0}.po-meta td,.po-items th,.po-items td{border:1px solid #0f172a;padding:7px 8px;vertical-align:top}.po-meta td{height:58px}.cell-title{font-size:11px;font-weight:800;text-transform:uppercase;letter-spacing:.02em;margin-bottom:5px}.provider-name{font-weight:800;margin-bottom:5px}.muted{color:#334155}.po-items th{text-align:center;font-size:11px;font-weight:800;text-transform:uppercase;background:#f8fafc}.po-items td{line-height:1.35}.num{text-align:center;width:38px}.service-name{font-weight:700}.capacity,.coords{text-align:center;width:118px}.address{width:260px}.verify-row{display:flex;align-items:flex-end;justify-content:space-between;gap:24px;margin-top:38mm}.qr-box{width:180px;text-align:center;color:#475569;font-size:11px;line-height:1.35}.qr-box img{width:92px;height:92px;display:block;margin:0 auto 7px}.qr-link{font-size:9px;word-break:break-all;color:#64748b}
+    .sign-row{display:flex;justify-content:flex-end;margin-top:24px}.sign-box{width:260px;text-align:center;min-height:130px}.sign-place{font-size:13px;margin-bottom:8px}.line{border-top:1px solid #64748b;padding-top:7px;font-weight:800}.role{font-size:12px;color:#64748b;margin-top:3px}
+    .sig-img{height:54px;max-width:220px;object-fit:contain;margin:0 auto 6px;display:block}.sig-empty{height:54px;margin-bottom:6px}
+    @media(max-width:640px){.sheet{width:calc(100vw - 28px);min-height:auto;padding:22px 16px;overflow:auto}.head{align-items:center}.doc-title h1{font-size:18px}.po-meta,.po-items{min-width:760px}.verify-row{display:block}.qr-box{margin:0 auto 22px}.sign-row{justify-content:center}.sign-box{width:100%}}
+    @media print{body{background:#fff}.sheet{width:210mm;min-height:297mm;margin:0;border:0;border-radius:0;box-shadow:none;padding:10mm 12mm}@page{size:A4;margin:8mm}}
+  </style>
+</head>
+<body>
+  <main class="sheet">
+    <section class="head">
+      <img src="{{.LogoURL}}" alt="Netsmile" class="logo" onerror="this.onerror=null;this.src='{{.LogoFallbackURL}}';">
+      <div class="doc-title">
+        <h1>{{.Title}}</h1>
+        <div class="doc-no">{{.NomorPO}}</div>
+      </div>
+    </section>
+
+    <table class="po-meta">
+      <tr>
+        <td rowspan="2" style="width:34%">
+          <div class="cell-title">Kepada</div>
+          <div class="provider-name">{{if .ProviderName}}{{.ProviderName}}{{else}}{{.Vendor}}{{end}}</div>
+          <div class="muted">{{.ProviderRole}}</div>
+          <div>{{.ProviderAddress}}</div>
+        </td>
+        <td>
+          <div class="cell-title">Tanggal {{.TanggalPO}}</div>
+          <div class="muted">Nomor PO: {{.NomorPO}}</div>
+        </td>
+      </tr>
+      <tr>
+        <td>
+          <div class="cell-title">Alamat Penagihan</div>
+          <div class="provider-name">{{.BillingName}}</div>
+          <div>{{.BillingAddress}}</div>
+        </td>
+      </tr>
+    </table>
+
+    <table class="po-items">
+      <thead>
+        <tr>
+          <th class="num">No.</th>
+          <th>Nama Layanan</th>
+          <th class="capacity">Kapasitas</th>
+          <th class="coords">Koordinat</th>
+          <th class="address">Alamat Instalasi</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td class="num">1.</td>
+          <td class="service-name">{{.Paket}}</td>
+          <td class="capacity">{{.Kapasitas}}</td>
+          <td class="coords">{{.Koordinat}}</td>
+          <td class="address">{{.Alamat}}</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <section class="verify-row">
+      <div class="qr-box">
+        {{if .POQRCodeURL}}<img src="{{.POQRCodeURL}}" alt="QR validasi PO">{{end}}
+        <div>Scan untuk validasi keaslian PO</div>
+        {{if .POVerifyURL}}<div class="qr-link">{{.POVerifyURL}}</div>{{end}}
+      </div>
+      <div class="sign-row">
+        <div class="sign-box">
+          <div class="sign-place">{{.TempatTTD}}, {{.TanggalPO}}</div>
+          {{if .POSignatureData}}<img src="{{.POSignatureData}}" alt="Tanda tangan" class="sig-img">{{else}}<div class="sig-empty"></div>{{end}}
+          <div class="line">{{.POSignerName}}</div>
+          <div class="role">{{.POSignerRole}}</div>
+          {{if .POSignedAt}}<div class="role">Ditandatangani digital: {{.POSignedAt}}</div>{{end}}
+        </div>
+      </div>
+    </section>
+  </main>
+</body>
+</html>`
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_ = template.Must(template.New("soho-po").Parse(page)).Execute(w, data)
+}

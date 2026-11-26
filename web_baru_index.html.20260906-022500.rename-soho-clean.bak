@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>CMS STI - Dashboard</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&family=Fraunces:wght@700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="./assets/css/app.css?v=20260822-contract-print-color1">
+</head>
+<body>
+  <div id="app-root">
+    <div class="boot-screen">
+      <div class="boot-card">
+        <div class="boot-spinner"></div>
+        <div>
+          <strong>Loading</strong>
+          <span>Menyiapkan aplikasi.</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <noscript>
+    <div class="boot-screen">
+      <div class="boot-card">
+        <div>
+          <strong>JavaScript diperlukan</strong>
+          <span>Web baru ini berjalan sebagai aplikasi frontend penuh.</span>
+        </div>
+      </div>
+    </div>
+  </noscript>
+
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <script type="module" src="./assets/js/react/main.js?v=20260906-soho-bitstream-list"></script>
+</body>
+</html>

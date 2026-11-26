@@ -1,0 +1,2341 @@
+const ReactLib = window.React;
+const h = ReactLib.createElement;
+
+function getWorkOrderApiBase() {
+  const configured = String(window.WEB_BARU_API_BASE_PATH || '/superspace/rest-api-go/api/v1').trim();
+  const normalized = configured.replace(/\/+$/, '');
+  if (/^https?:\/\//i.test(normalized)) return normalized;
+  return `${window.location.origin}${normalized.startsWith('/') ? normalized : `/${normalized}`}`;
+}
+
+function getLegacyUploadBaseUrl() {
+  return 'https://cdn.superspace.id/cms.superspace.id/';
+}
+
+function getCdnUploadBaseUrl() {
+  return 'https://cdn.superspace.id/cms.superspace.id/uploads/';
+}
+
+function resolveStoredFileUrl(path) {
+  const raw = String(path || '').trim();
+  if (!raw) return '';
+  if (/^https?:\/\//i.test(raw)) return raw;
+  const normalized = raw.replace(/^\/+/, '');
+  if (/^uploads\//i.test(normalized)) {
+    return getLegacyUploadBaseUrl().replace(/\/+$/, '') + '/' + normalized;
+  }
+  if (/^(registrasi|eviden)\//i.test(normalized)) {
+    return getCdnUploadBaseUrl().replace(/\/+$/, '') + '/' + normalized;
+  }
+  return `../${normalized}`;
+}
+
+function escapeHtml(text) {
+  return String(text || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#039;');
+}
+
+function apiErrorMessage(json, fallback) {
+  const message = String(json?.message || '').trim();
+  const detail = String(json?.detail || '').trim();
+  if (message && detail && detail !== message) return `${message} (${detail})`;
+  return message || detail || fallback;
+}
+
+function renderStatusBadge(status = '', approvalStatus = '') {
+  const normalized = String(status || '').toLowerCase();
+  const normalizedApproval = String(approvalStatus || '').toLowerCase();
+  let config = { bg: '#dbeafe', color: '#1d4ed8', text: 'MENUNGGU' };
+  if (normalized === 'proses' && normalizedApproval === 'menunggu') {
+    config = { bg: '#f3e8ff', color: '#7e22ce', text: 'MENUNGGU APPROVE' };
+  } else if (normalized === 'proses') {
+    config = { bg: '#fef3c7', color: '#b45309', text: 'PROSES' };
+  } else if (normalized === 'selesai') {
+    config = { bg: '#dcfce7', color: '#15803d', text: 'SELESAI' };
+  }
+  return h('span', {
+    style: {
+      display: 'inline-flex',
+      alignItems: 'center',
+      gap: '6px',
+      padding: '5px 10px',
+      borderRadius: '999px',
+      fontSize: '11px',
+      fontWeight: '700',
+      background: config.bg,
+      color: config.color
+    }
+  }, [
+    h('span', {
+      key: 'dot',
+      style: { width: '8px', height: '8px', borderRadius: '50%', background: 'currentColor' }
+    }),
+    config.text
+  ]);
+}
+
+function renderCategoryBadge(category = '') {
+  const normalized = String(category || '').toLowerCase();
+  let config = { bg: '#ffedd5', color: '#c2410c', text: 'Gangguan' };
+  if (normalized === 'ikr') {
+    config = { bg: '#dbeafe', color: '#1d4ed8', text: 'IKR' };
+  } else if (normalized === 'corporate') {
+    config = { bg: '#ede9fe', color: '#6d28d9', text: 'Corporate' };
+  } else if (normalized === 'lainnya') {
+    config = { bg: '#dcfce7', color: '#15803d', text: 'Lainnya' };
+  }
+  return h('span', {
+    style: {
+      display: 'inline-flex',
+      alignItems: 'center',
+      padding: '5px 10px',
+      borderRadius: '999px',
+      fontSize: '11px',
+      fontWeight: '700',
+      background: config.bg,
+      color: config.color
+    }
+  }, config.text);
+}
+
+function actionIcon(svg, className, title, onClick) {
+  return h('span', { className: 'ui-tooltip', 'data-tooltip': title || '' }, [
+    h('button', {
+      className,
+      type: 'button',
+      onClick,
+      key: 'button'
+    }, h('span', {
+      className: 'sales-icon-glyph',
+      dangerouslySetInnerHTML: { __html: svg }
+    }))
+  ]);
+}
+
+function imageActionSvg() {
+  return '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>';
+}
+
+function processActionSvg() {
+  return '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="3"></circle><circle cx="18" cy="18" r="3"></circle><path d="M8.5 8.5l7 7"></path><path d="M14 8h4v4"></path></svg>';
+}
+
+function printActionSvg() {
+  return '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 6 2 18 2 18 9"></polyline><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"></path><rect x="6" y="14" width="12" height="8"></rect></svg>';
+}
+
+function resendActionSvg() {
+  return '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M22 2L11 13"></path><path d="M22 2l-7 20-4-9-9-4 20-7z"></path></svg>';
+}
+
+function isSohoTicket(row = {}) {
+  return String(row?.referensi_tipe || '').toLowerCase() === 'soho'
+    || String(row?.jenis_pelanggan || '').toLowerCase() === 'soho'
+    || String(row?.id_soho || '').trim() !== '';
+}
+
+function isSohoPOSigned(row = {}) {
+  return String(row?.po_status || '').trim().toLowerCase() === 'signed'
+    || String(row?.po_signed_at || '').trim() !== '';
+}
+
+function workOrderRowKey(row) {
+  return String(
+    row?.id_keluhan
+    || row?.id_tiket
+    || row?.id_psb
+    || row?.nomor_tiket
+    || ''
+  ).trim();
+}
+
+function mergeRowsPreserveReference(prevRows, nextRows) {
+  const previous = Array.isArray(prevRows) ? prevRows : [];
+  const incoming = Array.isArray(nextRows) ? nextRows : [];
+  if (!previous.length) return incoming;
+  const prevByKey = new Map();
+  previous.forEach((item) => {
+    const key = workOrderRowKey(item);
+    if (key) prevByKey.set(key, item);
+  });
+  return incoming.map((item) => {
+    const key = workOrderRowKey(item);
+    if (!key || !prevByKey.has(key)) return item;
+    const prev = prevByKey.get(key);
+    const prevJson = JSON.stringify(prev || {});
+    const nextJson = JSON.stringify(item || {});
+    return prevJson === nextJson ? prev : item;
+  });
+}
+
+function LegacyPhotoCard({ label, path, onPreview, imageIndex = 0, masked = false }) {
+  const [loaded, setLoaded] = ReactLib.useState(false);
+  const [failed, setFailed] = ReactLib.useState(false);
+  const [retryNonce, setRetryNonce] = ReactLib.useState(0);
+  const safeUrl = resolveStoredFileUrl(path);
+  const imageSrc = retryNonce > 0
+    ? `${safeUrl}${safeUrl.includes('?') ? '&' : '?'}retry=${retryNonce}`
+    : safeUrl;
+  if (!safeUrl) {
+    return h('div', { className: 'sales-photo-wrap' }, [
+      h('div', { className: 'sales-detail-label', key: 'label' }, label),
+      h('div', { className: 'sales-photo-empty', key: 'empty' }, 'Belum ada upload')
+    ]);
+  }
+  return h('div', { className: 'sales-photo-wrap' }, [
+    h('div', { className: 'sales-detail-label', key: 'label' }, label),
+    h('div', { className: 'sales-photo-card', key: 'card' }, [
+      h('button', {
+        type: 'button',
+        className: 'sales-photo-trigger',
+        onClick: () => onPreview && onPreview(imageIndex),
+        key: 'link'
+      }, [
+        !loaded && !failed ? h('div', { className: 'sales-photo-skeleton', key: 'skeleton' }) : null,
+        h('img', {
+          src: imageSrc,
+          alt: label,
+          className: 'sales-photo-img',
+          key: 'img',
+          style: {
+            opacity: loaded ? 1 : 0,
+            transition: 'opacity .2s ease',
+            filter: masked ? 'blur(16px)' : 'none'
+          },
+          onContextMenu: masked ? (event) => event.preventDefault() : undefined,
+          onDragStart: masked ? (event) => event.preventDefault() : undefined,
+          onLoad: () => setLoaded(true),
+          onError: () => {
+            setFailed(true);
+            setLoaded(false);
+          }
+        }),
+        failed ? h('div', {
+          key: 'failed',
+          style: {
+            position: 'absolute',
+            inset: '0',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '8px',
+            alignItems: 'center',
+            justifyContent: 'center',
+            background: 'rgba(248,250,252,.92)',
+            color: '#64748b',
+            fontSize: '12px',
+            fontWeight: '600'
+          }
+        }, [
+          h('div', { key: 'text' }, 'Gagal memuat'),
+          h('button', {
+            type: 'button',
+            className: 'link-button',
+            key: 'retry',
+            title: 'Muat Ulang',
+            'aria-label': 'Muat Ulang',
+            onClick: (event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              setFailed(false);
+              setLoaded(false);
+              setRetryNonce(Date.now());
+            },
+            style: { display: 'inline-flex', alignItems: 'center', padding: '4px 10px' }
+          }, h('span', { key: 'icon', 'aria-hidden': 'true' }, '\u21BB'))
+        ]) : null
+      ]),
+      h('div', { className: 'sales-inline-actions', key: 'actions' }, [
+        h('button', {
+          type: 'button',
+          className: 'link-button',
+          onClick: () => onPreview && onPreview(imageIndex),
+          key: 'open'
+        }, 'Zoom Gambar')
+      ]),
+    ])
+  ]);
+}
+
+function GalleryPreviewModal({ images, initialIndex = 0, onClose }) {
+  const gallery = Array.isArray(images) ? images.filter((item) => item && item.url) : [];
+  const [activeIndex, setActiveIndex] = ReactLib.useState(() => {
+    if (!gallery.length) return 0;
+    const normalized = Number(initialIndex || 0);
+    if (normalized < 0) return 0;
+    if (normalized >= gallery.length) return gallery.length - 1;
+    return normalized;
+  });
+  const [scale, setScale] = ReactLib.useState(1);
+  const activeImage = gallery[activeIndex] || null;
+
+  ReactLib.useEffect(() => {
+    setScale(1);
+  }, [activeIndex]);
+
+  ReactLib.useEffect(() => {
+    if (!activeImage) return undefined;
+    const handleKeyDown = (event) => {
+      if (event.key === 'Escape') {
+        onClose();
+        return;
+      }
+      if (gallery.length > 1 && event.key === 'ArrowRight') {
+        setActiveIndex((current) => (current + 1) % gallery.length);
+      }
+      if (gallery.length > 1 && event.key === 'ArrowLeft') {
+        setActiveIndex((current) => (current - 1 + gallery.length) % gallery.length);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [activeImage, gallery.length, onClose]);
+
+  if (!activeImage) return null;
+
+  const updateScale = (nextScale) => {
+    const normalized = Math.max(1, Math.min(4, Number(nextScale) || 1));
+    setScale(Number(normalized.toFixed(2)));
+  };
+
+  const handleWheel = (event) => {
+    event.preventDefault();
+    const delta = event.deltaY < 0 ? 0.2 : -0.2;
+    updateScale(scale + delta);
+  };
+
+  return h('div', { className: 'image-preview-backdrop', onClick: onClose }, [
+    h('div', {
+      className: 'image-preview-card',
+      onClick: (event) => event.stopPropagation(),
+      key: 'card'
+    }, [
+      h('div', { className: 'image-preview-head', key: 'head' }, [
+        h('div', { className: 'image-preview-head-left', key: 'left' }, [
+          h('div', { className: 'image-preview-title', key: 'title' }, activeImage.label || 'Preview Gambar'),
+          gallery.length > 1 ? h('div', { className: 'image-preview-counter', key: 'counter' }, `${activeIndex + 1} / ${gallery.length}`) : null
+        ]),
+        h('div', { className: 'image-preview-toolbar', key: 'toolbar' }, [
+          h('button', { className: 'image-preview-toolbtn', type: 'button', onClick: () => updateScale(scale - 0.2), disabled: scale <= 1, key: 'zoomout' }, '-'),
+          h('div', { className: 'image-preview-zoomlabel', key: 'zoomlabel' }, `${Math.round(scale * 100)}%`),
+          h('button', { className: 'image-preview-toolbtn', type: 'button', onClick: () => updateScale(scale + 0.2), disabled: scale >= 4, key: 'zoomin' }, '+'),
+          h('button', { className: 'modal-close', type: 'button', onClick: onClose, key: 'close' }, '\u00D7')
+        ])
+      ]),
+      h('div', { className: 'image-preview-body', key: 'body' }, [
+        gallery.length > 1 ? h('button', { type: 'button', className: 'image-preview-nav image-preview-nav-prev', onClick: () => setActiveIndex((current) => (current - 1 + gallery.length) % gallery.length), key: 'prev' }, '\u2039') : null,
+        h('div', { className: 'image-preview-stage', onWheel: handleWheel, key: 'stage' }, [
+          h('img', {
+            src: activeImage.url,
+            alt: activeImage.label || 'Preview Gambar',
+            className: 'image-preview-img',
+            style: {
+              transform: `scale(${scale})`,
+              filter: activeImage.masked ? 'blur(20px)' : 'none'
+            },
+            onContextMenu: activeImage.masked ? (event) => event.preventDefault() : undefined,
+            onDragStart: activeImage.masked ? (event) => event.preventDefault() : undefined,
+            key: 'img'
+          })
+        ]),
+        gallery.length > 1 ? h('button', { type: 'button', className: 'image-preview-nav image-preview-nav-next', onClick: () => setActiveIndex((current) => (current + 1) % gallery.length), key: 'next' }, '\u203A') : null
+      ])
+    ])
+  ]);
+}
+
+function Modal({ title, subtitle, content, onClose, cardClassName = 'modal-card modal-card-wide' }) {
+  return h('div', { className: 'modal-backdrop', onClick: onClose }, [
+    h('div', {
+      className: cardClassName,
+      onClick: (event) => event.stopPropagation(),
+      key: 'card'
+    }, [
+      h('div', { className: 'modal-head', key: 'head' }, [
+        h('div', { key: 'copy' }, [
+          h('div', { className: 'modal-title', key: 'title' }, title),
+          subtitle ? h('div', { className: 'modal-sub', key: 'sub' }, subtitle) : null
+        ]),
+        h('button', { className: 'modal-close', type: 'button', onClick: onClose, key: 'close' }, '\u00D7')
+      ]),
+      h('div', { className: 'modal-body', key: 'body' }, content)
+    ])
+  ]);
+}
+
+function POPreviewModal({ url, loading, onClose, onLoaded, title = 'Preview PO Provider', subtitle = 'PO dibuka di dalam aplikasi', loadingText = 'Menyiapkan preview PO.', frameTitle = 'PO Provider Netsmile SOHO' }) {
+  const iframeRef = ReactLib.useRef(null);
+  const handlePrint = ReactLib.useCallback(() => {
+    const frameWindow = iframeRef.current?.contentWindow;
+    if (!frameWindow) return;
+    frameWindow.focus();
+    frameWindow.print();
+  }, []);
+
+  return h('div', { className: 'modal-backdrop', onClick: onClose }, [
+    h('div', {
+      className: 'modal-card',
+      style: { width: 'min(1180px, calc(100vw - 24px))', maxWidth: '1180px', maxHeight: 'calc(100vh - 24px)', overflow: 'hidden' },
+      onClick: (event) => event.stopPropagation(),
+      key: 'card'
+    }, [
+      h('div', { className: 'modal-head', key: 'head' }, [
+        h('div', { key: 'copy' }, [
+          h('div', { className: 'modal-title', key: 'title' }, title),
+          h('div', { className: 'modal-sub', key: 'sub' }, subtitle)
+        ]),
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px' }, key: 'actions' }, [
+          h('button', { className: 'btn btn-primary', type: 'button', onClick: handlePrint, key: 'print' }, 'Print / Simpan PDF'),
+          h('button', { className: 'modal-close', type: 'button', onClick: onClose, key: 'close' }, '\u00D7')
+        ])
+      ]),
+      h('div', { className: 'modal-body', style: { paddingTop: '12px', overflow: 'hidden' }, key: 'body' }, [
+        loading ? h('div', { className: 'loading-state', style: { marginBottom: '10px' }, key: 'loading' }, [
+          h('div', { className: 'loading-spinner', key: 'spinner' }),
+          h('div', { className: 'loading-copy', key: 'copy' }, [
+            h('strong', { key: 'title' }, 'Loading'),
+            h('span', { key: 'sub' }, loadingText)
+          ])
+        ]) : null,
+        h('div', { style: { border: '1px solid #dbe5f4', borderRadius: '12px', overflow: 'hidden', background: '#fff' }, key: 'frame-wrap' }, [
+          h('iframe', {
+            ref: iframeRef,
+            title: frameTitle,
+            src: url || 'about:blank',
+            onLoad: onLoaded,
+            style: { width: '100%', height: 'calc(100vh - 170px)', border: '0', display: 'block' },
+            key: 'frame'
+          })
+        ])
+      ])
+    ])
+  ]);
+}
+
+function detailCell(label, value, fullWidth = false) {
+  return h('div', { className: 'sales-detail-item', style: fullWidth ? { gridColumn: '1 / -1' } : undefined }, [
+    h('div', { className: 'sales-detail-value', key: 'value' }, value || '-'),
+    h('div', { className: 'sales-detail-label', key: 'label' }, label)
+  ]);
+}
+
+function buildImageItems(detail = {}, options = {}) {
+  try {
+    const maskKtp = !!options.maskKtp;
+    const includeIdentity = options.includeIdentity !== false;
+    const identityItems = includeIdentity ? [
+      { label: 'Foto KTP', url: resolveStoredFileUrl(detail?.foto_ktp || ''), masked: maskKtp },
+      { label: 'Foto Bangunan', url: resolveStoredFileUrl(detail?.foto_bangunan || '') }
+    ] : [];
+    return [
+      ...identityItems,
+      ...normalizeLampiran(detail?.gambar).map((url, index) => ({ label: `Lampiran ${index + 1}`, url }))
+    ].filter((item) => item.url);
+  } catch (error) {
+    return [];
+  }
+}
+
+function normalizeLampiran(rawValue) {
+  const items = [];
+  const appendValue = (value) => {
+    if (!value) return;
+    if (Array.isArray(value)) {
+      value.forEach(appendValue);
+      return;
+    }
+    if (typeof value === 'object') {
+      appendValue(value.url || value.path || value.file || value.gambar || value.foto || '');
+      return;
+    }
+    const text = String(value || '').trim();
+    if (!text) return;
+    if ((text.startsWith('[') && text.endsWith(']')) || (text.startsWith('{') && text.endsWith('}'))) {
+      try {
+        const parsed = JSON.parse(text);
+        appendValue(parsed);
+        return;
+      } catch (error) {}
+    }
+    const url = resolveStoredFileUrl(text);
+    if (url) items.push(url);
+  };
+  appendValue(rawValue);
+  const unique = new Set(items.filter(Boolean));
+  return Array.from(unique);
+}
+
+function Pagination({ page, totalPage, onPageChange }) {
+  const safeTotalPage = Math.max(1, Number(totalPage || 1));
+  const safePage = Math.min(safeTotalPage, Math.max(1, Number(page || 1)));
+
+  const items = [];
+  const addButton = (label, value, active = false, disabled = false) => {
+    items.push(h('button', {
+      type: 'button',
+      className: active ? 'sales-page-btn active' : 'sales-page-btn',
+      disabled,
+      onClick: () => !disabled && onPageChange(value),
+      key: `${label}-${value}`
+    }, label));
+  };
+  const addDots = (key) => items.push(h('span', { className: 'sales-page-info', key }, '...'));
+
+  addButton('« First', 1, false, safePage === 1);
+  addButton('‹ Prev', safePage - 1, false, safePage === 1);
+
+  if (safeTotalPage <= 7) {
+    for (let current = 1; current <= safeTotalPage; current += 1) {
+      addButton(String(current), current, current === safePage, current === safePage);
+    }
+  } else {
+    addButton('1', 1, safePage === 1, safePage === 1);
+    if (safePage > 4) addDots('dots-left');
+    let start = Math.max(2, safePage - 1);
+    let end = Math.min(safeTotalPage - 1, safePage + 1);
+    if (safePage <= 4) {
+      start = 2;
+      end = 4;
+    }
+    if (safePage >= safeTotalPage - 3) {
+      start = safeTotalPage - 3;
+      end = safeTotalPage - 1;
+    }
+    for (let current = start; current <= end; current += 1) {
+      addButton(String(current), current, current === safePage, current === safePage);
+    }
+    if (safePage < safeTotalPage - 3) addDots('dots-right');
+    addButton(String(safeTotalPage), safeTotalPage, safePage === safeTotalPage, safePage === safeTotalPage);
+  }
+
+  addButton('Next ›', safePage + 1, false, safePage === safeTotalPage);
+  addButton('Last »', safeTotalPage, false, safePage === safeTotalPage);
+
+  return h('div', { className: 'sales-pagination' }, items);
+}
+
+export function WorkOrderBaruPage({ refreshTick = 0 }) {
+  const [session, setSession] = ReactLib.useState({ loading: true, authenticated: false, user: { capabilities: [] } });
+  const [filters, setFilters] = ReactLib.useState({ page: 1, limit: 10, search: '', kategori: '' });
+  const searchDebounceRef = ReactLib.useRef(null);
+  const mountedRef = ReactLib.useRef(false);
+  const previousFiltersRef = ReactLib.useRef(filters);
+  const detailRequestRef = ReactLib.useRef(0);
+  const [state, setState] = ReactLib.useState({
+    status: 'loading',
+    rows: [],
+    totalPage: 1,
+    totalData: 0,
+    page: 1,
+    limit: 10,
+    kategoriList: [],
+    cabangList: [],
+    message: ''
+  });
+  const [detailModal, setDetailModal] = ReactLib.useState({ open: false, loading: false, technicalLoading: false, data: null, message: '' });
+  const [poPreview, setPoPreview] = ReactLib.useState({ open: false, loading: false, url: '', title: '' });
+  const [contractPreview, setContractPreview] = ReactLib.useState({ open: false, loading: false, url: '', title: '' });
+  const [corporateFBPreview, setCorporateFBPreview] = ReactLib.useState({ open: false, loading: false, url: '', title: '' });
+  const [corporateFBUpload, setCorporateFBUpload] = ReactLib.useState({ open: false, row: null, file: null, submitting: false, message: '', dragOver: false });
+  const [imagePreview, setImagePreview] = ReactLib.useState({ open: false, images: [], index: 0 });
+  const [addModal, setAddModal] = ReactLib.useState({
+    open: false,
+    submitting: false,
+    kategori: 'gangguan',
+    cabang: '',
+    search: '',
+    selected: null,
+    options: [],
+    loading: false,
+    judul: '',
+    isi: '',
+    noWa: '',
+    message: ''
+  });
+  const [processModal, setProcessModal] = ReactLib.useState({
+    open: false,
+    row: null,
+    mode: 'ticket',
+    loading: false,
+    submitting: false,
+    teknisiId: '',
+    teknisiOptions: [],
+    message: ''
+  });
+  const [rejectModal, setRejectModal] = ReactLib.useState({
+    open: false,
+    row: null,
+    submitting: false,
+    alasanBatal: '',
+    message: ''
+  });
+  const [activationModal, setActivationModal] = ReactLib.useState({
+    open: false,
+    row: null,
+    loading: false,
+    submitting: false,
+    mikrotik: '',
+    profil: '',
+    snOnt: '',
+    onuId: '',
+    mikrotikList: [],
+    profilList: [],
+    customer: null,
+    message: ''
+  });
+
+  const userCapabilities = session.user?.capabilities || [];
+  const roleNormalized = String(session.user?.level || '').toLowerCase().replace(/\s+/g, '_').replace(/-/g, '_');
+  const currentUserId = Number(session.user?.id_user || 0);
+  const canAddWo = userCapabilities.includes('action.tiket-baru.add');
+  const canDetailWo = userCapabilities.includes('action.tiket-baru.detail') || userCapabilities.includes('page.tiket-baru');
+  const canAssignTiketBaru = userCapabilities.includes('action.tiket-baru.process')
+    && ['superuser', 'admin', 'manager_operasional', 'branch_manager', 'manager_cabang', 'direktur_operasional'].includes(roleNormalized);
+  const canProcessTiketBaru = userCapabilities.includes('action.tiket-baru.process')
+    && (canAssignTiketBaru || roleNormalized === 'teknisi');
+  const canAssignIkr = userCapabilities.includes('action.sales-order.process')
+    && ['superuser', 'admin', 'manager_operasional', 'branch_manager', 'manager_cabang', 'direktur_operasional'].includes(roleNormalized);
+  const canProcessIkr = userCapabilities.includes('action.sales-order.process')
+    && (canAssignIkr || roleNormalized === 'teknisi');
+  const canCloseTiketBaru = (row = {}) => {
+    if (!userCapabilities.includes('action.tiket-proses.close')) return false;
+    if (String(row.approval_status || '').toLowerCase() === 'menunggu') return false;
+    if (['superuser', 'admin', 'manager_operasional', 'branch_manager', 'manager_cabang', 'direktur_operasional'].includes(roleNormalized)) {
+      return true;
+    }
+    if (roleNormalized === 'teknisi') {
+      return Number(row.teknisi_id || 0) === currentUserId;
+    }
+    return false;
+  };
+  const canRejectIkr = userCapabilities.includes('action.sales-order.reject') || userCapabilities.includes('action.work-order.reject');
+  const canActivateIkr = userCapabilities.includes('action.work-order.activate');
+  const canPushOlt = userCapabilities.includes('action.work-order.push-olt');
+  const canSubmitEviden = userCapabilities.includes('action.work-order.submit-eviden');
+  const canReviewEviden = userCapabilities.includes('action.work-order.review-eviden') || userCapabilities.includes('action.work-order.approve');
+  const canPrintSohoPO = userCapabilities.includes('action.tiket-baru.soho.print-po');
+  const canResendSohoPOLink = userCapabilities.includes('action.tiket-baru.soho.resend-po-link');
+  const canSohoPreviewContract = userCapabilities.includes('action.sales-order.soho.preview-contract');
+  const canPrintCorporateFB = userCapabilities.includes('action.tiket-baru.corporate.print-fb');
+  const canUploadCorporateFB = userCapabilities.includes('action.tiket-baru.corporate.upload-fb');
+
+  const getIkrIdPsb = ReactLib.useCallback((row) => Number(row?.id_psb || row?.referensi_id || row?.id_pelanggan || 0), []);
+
+  const fetchSession = ReactLib.useCallback(async () => {
+    const response = await fetch('./api/session', {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json' }
+    }).catch(() => null);
+    if (!response) {
+      setSession({ loading: false, authenticated: false, user: { capabilities: [] } });
+      return;
+    }
+    const json = await response.json().catch(() => null);
+    const data = json?.data || {};
+    const user = data.user || {};
+    if (!Array.isArray(user.capabilities)) user.capabilities = [];
+    setSession({
+      loading: false,
+      authenticated: !!data.authenticated,
+      user
+    });
+  }, []);
+
+  const showToast = ReactLib.useCallback((message, tone = 'error') => {
+    if (typeof window.webBaruToast === 'function') {
+      window.webBaruToast(message, tone);
+    }
+  }, []);
+  const askConfirm = ReactLib.useCallback(async (title, message, okLabel = 'Ya') => {
+    if (typeof window.webBaruConfirm === 'function') {
+      return await window.webBaruConfirm(title, message, okLabel);
+    }
+    return window.confirm(message);
+  }, []);
+
+  const resetProcessModal = ReactLib.useCallback(() => ({
+    open: false,
+    row: null,
+    mode: 'ticket',
+    loading: false,
+    submitting: false,
+    teknisiId: '',
+    teknisiOptions: [],
+    message: ''
+  }), []);
+
+  const resetRejectModal = ReactLib.useCallback(() => ({
+    open: false,
+    row: null,
+    submitting: false,
+    alasanBatal: '',
+    message: ''
+  }), []);
+
+  const resetActivationModal = ReactLib.useCallback(() => ({
+    open: false,
+    row: null,
+    loading: false,
+    submitting: false,
+    mikrotik: '',
+    profil: '',
+    snOnt: '',
+    onuId: '',
+    mikrotikList: [],
+    profilList: [],
+    customer: null,
+    message: ''
+  }), []);
+
+  const openSohoPOPreview = ReactLib.useCallback((row) => {
+    if (!canPrintSohoPO) {
+      showToast('Anda tidak memiliki akses cetak PO Provider', 'error');
+      return;
+    }
+    const idTiket = Number(row?.id_tiket || row?.id_keluhan || 0);
+    if (!idTiket) {
+      showToast('ID tiket tidak valid', 'error');
+      return;
+    }
+    const apiBase = getWorkOrderApiBase();
+    setPoPreview({
+      open: true,
+      loading: true,
+      url: `${apiBase}/tiket-baru/soho-po-preview?id_tiket=${encodeURIComponent(String(idTiket))}&embed=1`,
+      title: row?.nama_company || row?.nama_pelanggan || row?.judul_tiket || row?.judul_keluhan || ''
+    });
+  }, [canPrintSohoPO, showToast]);
+
+  const openSohoContractPreview = ReactLib.useCallback((row) => {
+    if (!canSohoPreviewContract) {
+      showToast('Anda tidak memiliki akses preview kontrak', 'error');
+      return;
+    }
+    const idSoho = String(row?.id_soho || row?.referensi_id || row?.id_pelanggan || '').trim();
+    if (!idSoho) {
+      showToast('ID pelanggan SOHO tidak valid', 'error');
+      return;
+    }
+    const apiBase = getWorkOrderApiBase();
+    setContractPreview({
+      open: true,
+      loading: true,
+      url: `${apiBase}/tiket-baru/soho-contract-preview?id_soho=${encodeURIComponent(idSoho)}&embed=1`,
+      title: row?.nama_company || row?.nama_pelanggan || ''
+    });
+  }, [canSohoPreviewContract, showToast]);
+
+  const openCorporateFBPreview = ReactLib.useCallback((row) => {
+    if (!canPrintCorporateFB) {
+      showToast('Anda tidak memiliki akses cetak Form Berlangganan Dedicated', 'error');
+      return;
+    }
+    const idTiket = Number(row?.id_tiket || row?.id_keluhan || 0);
+    if (!idTiket) {
+      showToast('ID tiket tidak valid', 'error');
+      return;
+    }
+    const apiBase = getWorkOrderApiBase();
+    setCorporateFBPreview({
+      open: true,
+      loading: true,
+      url: `${apiBase}/tiket-baru/corporate-fb-preview?id_tiket=${encodeURIComponent(String(idTiket))}&embed=1`,
+      title: row?.nama_pelanggan || row?.judul_tiket || row?.judul_keluhan || ''
+    });
+  }, [canPrintCorporateFB, showToast]);
+
+  const openCorporateFBUpload = ReactLib.useCallback((row) => {
+    if (!canUploadCorporateFB) {
+      showToast('Anda tidak memiliki akses upload Form Berlangganan Dedicated', 'error');
+      return;
+    }
+    setCorporateFBUpload({ open: true, row, file: null, submitting: false, message: '', dragOver: false });
+  }, [canUploadCorporateFB, showToast]);
+
+  const chooseCorporateFBFile = ReactLib.useCallback((file) => {
+    if (!file) {
+      setCorporateFBUpload((current) => ({ ...current, file: null, message: '', dragOver: false }));
+      return;
+    }
+    const name = String(file.name || '').toLowerCase();
+    const type = String(file.type || '').toLowerCase();
+    const allowed = /\.(pdf|jpg|jpeg|png|webp)$/i.test(name)
+      || type === 'application/pdf'
+      || type.startsWith('image/');
+    if (!allowed) {
+      setCorporateFBUpload((current) => ({
+        ...current,
+        file: null,
+        dragOver: false,
+        message: 'Format file harus PDF, JPG, PNG, atau WEBP.'
+      }));
+      return;
+    }
+    if (file.size > 25 * 1024 * 1024) {
+      setCorporateFBUpload((current) => ({
+        ...current,
+        file: null,
+        dragOver: false,
+        message: 'Ukuran file maksimal 25 MB.'
+      }));
+      return;
+    }
+    setCorporateFBUpload((current) => ({ ...current, file, message: '', dragOver: false }));
+  }, []);
+
+  const fetchList = ReactLib.useCallback(async (nextFilters, options = {}) => {
+    const silent = !!options.silent;
+    const background = !!options.background;
+    const keepCurrentView = silent || background;
+    setState((current) => ({
+      ...current,
+      status: keepCurrentView ? current.status : 'loading',
+      message: keepCurrentView ? current.message : ''
+    }));
+
+    const query = new URLSearchParams();
+    query.set('page', String(nextFilters.page || 1));
+    query.set('limit', String(nextFilters.limit || 10));
+    if (nextFilters.search) query.set('search', nextFilters.search);
+    if (nextFilters.kategori) query.set('kategori', nextFilters.kategori);
+
+    const response = await fetch(`./api/work-order/list?${query.toString()}`, {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json' }
+    }).catch(() => null);
+
+    if (!response) {
+      if (!background) {
+        setState((current) => ({ ...current, status: 'error', message: 'Kesalahan koneksi saat memuat Tiket Baru.' }));
+      }
+      return;
+    }
+
+    const json = await response.json().catch(() => null);
+    if (!response.ok || !json || json.success === false) {
+      if (!background) {
+        setState((current) => ({
+          ...current,
+          status: response.status === 401 ? 'unauthorized' : 'error',
+          message: json?.message || 'Gagal memuat Tiket Baru.'
+        }));
+      }
+      return;
+    }
+
+    const payload = json?.data || {};
+    const meta = payload.meta || payload.pagination || json.meta || json.pagination || {};
+    const rows = Array.isArray(json.data)
+      ? json.data
+      : (Array.isArray(payload.rows) ? payload.rows : (Array.isArray(payload.items) ? payload.items : []));
+    const totalData = Number(
+      json.totalData
+      ?? json.total_data
+      ?? json.total
+      ?? payload.totalData
+      ?? payload.total_data
+      ?? payload.total
+      ?? meta.totalData
+      ?? meta.total_data
+      ?? meta.total
+      ?? rows.length
+      ?? 0
+    ) || 0;
+    const limit = Number(
+      json.limit
+      ?? json.perPage
+      ?? json.per_page
+      ?? payload.limit
+      ?? payload.perPage
+      ?? payload.per_page
+      ?? meta.limit
+      ?? meta.perPage
+      ?? meta.per_page
+      ?? nextFilters.limit
+      ?? 10
+    ) || 10;
+    const page = Number(
+      json.page
+      ?? json.currentPage
+      ?? json.current_page
+      ?? payload.page
+      ?? payload.currentPage
+      ?? payload.current_page
+      ?? meta.page
+      ?? meta.currentPage
+      ?? meta.current_page
+      ?? nextFilters.page
+      ?? 1
+    ) || 1;
+    const totalPageRaw = Number(
+      json.totalPage
+      ?? json.total_page
+      ?? json.last_page
+      ?? payload.totalPage
+      ?? payload.total_page
+      ?? payload.last_page
+      ?? meta.totalPage
+      ?? meta.total_page
+      ?? meta.last_page
+      ?? 0
+    ) || 0;
+    const totalPage = Math.max(1, totalPageRaw > 0 ? totalPageRaw : Math.ceil(totalData / Math.max(1, limit)));
+    if (background) {
+      setState((current) => ({
+        ...current,
+      status: 'ready',
+      rows: mergeRowsPreserveReference(current.rows, rows),
+      totalPage,
+      totalData,
+      page,
+      limit,
+      kategoriList: Array.isArray(json.kategoriList) ? json.kategoriList : (Array.isArray(payload.kategoriList) ? payload.kategoriList : []),
+      cabangList: Array.isArray(json.cabangList)
+        ? json.cabangList
+        : (Array.isArray(payload.cabangList)
+          ? payload.cabangList
+          : (Array.isArray(payload.cabang_list) ? payload.cabang_list : [])),
+      message: ''
+    }));
+      return;
+    }
+    setState({
+      status: 'ready',
+      rows,
+      totalPage,
+      totalData,
+      page,
+      limit,
+      kategoriList: Array.isArray(json.kategoriList) ? json.kategoriList : (Array.isArray(payload.kategoriList) ? payload.kategoriList : []),
+      cabangList: Array.isArray(json.cabangList)
+        ? json.cabangList
+        : (Array.isArray(payload.cabangList)
+          ? payload.cabangList
+          : (Array.isArray(payload.cabang_list) ? payload.cabang_list : [])),
+      message: ''
+    });
+  }, []);
+
+  const submitCorporateFBUpload = ReactLib.useCallback(async () => {
+    const idTiket = Number(corporateFBUpload.row?.id_tiket || corporateFBUpload.row?.id_keluhan || 0);
+    if (!idTiket) {
+      setCorporateFBUpload((current) => ({ ...current, message: 'ID tiket tidak valid.' }));
+      return;
+    }
+    if (!corporateFBUpload.file) {
+      setCorporateFBUpload((current) => ({ ...current, message: 'File Form Berlangganan wajib dipilih.' }));
+      return;
+    }
+    const payload = new FormData();
+    payload.append('id_tiket', String(idTiket));
+    payload.append('fb_file', corporateFBUpload.file);
+    setCorporateFBUpload((current) => ({ ...current, submitting: true, message: '' }));
+    const response = await fetch('./api/tiket-baru/corporate-fb-upload', {
+      method: 'POST',
+      credentials: 'same-origin',
+      body: payload
+    }).catch(() => null);
+    if (!response) {
+      setCorporateFBUpload((current) => ({ ...current, submitting: false, message: 'Kesalahan koneksi ke server.' }));
+      return;
+    }
+    const json = await response.json().catch(() => null);
+    if (!response.ok || !json || json.success === false) {
+      setCorporateFBUpload((current) => ({ ...current, submitting: false, message: apiErrorMessage(json, 'Gagal upload Form Berlangganan Dedicated.') }));
+      return;
+    }
+    setCorporateFBUpload({ open: false, row: null, file: null, submitting: false, message: '', dragOver: false });
+    setDetailModal((current) => current.open ? { open: false, loading: false, data: null, message: '' } : current);
+    showToast(json.message || 'Form Berlangganan Dedicated berhasil diupload', 'success');
+    fetchList(filters, { silent: true });
+  }, [corporateFBUpload.file, corporateFBUpload.row, fetchList, filters, showToast]);
+
+  const fetchDetail = ReactLib.useCallback(async (row) => {
+    if (!canDetailWo) {
+      showToast('Anda tidak memiliki akses detail Tiket baru', 'error');
+      return;
+    }
+    const idTiket = Number(row?.id_keluhan || row?.id_tiket || row?.id_psb || 0);
+    if (!idTiket) {
+      showToast('ID detail Tiket tidak valid', 'error');
+      return;
+    }
+    const requestKey = Date.now();
+    detailRequestRef.current = requestKey;
+    const seeded = {
+      __seed: true,
+      id_keluhan: row?.id_keluhan || '',
+      id_psb: row?.id_psb || row?.referensi_id || '',
+      id_pelanggan: row?.id_pelanggan || '',
+      nama_pelanggan: row?.nama_pelanggan || '',
+      nomor_tiket: row?.nomor_tiket || '',
+      kategori_tiket: row?.kategori_tiket || '',
+      referensi_tipe: row?.referensi_tipe || '',
+      referensi_id: row?.referensi_id || '',
+      id_soho: row?.id_soho || '',
+      nomor_po: row?.nomor_po || '',
+      po_status: row?.po_status || '',
+      po_signed_at: row?.po_signed_at || '',
+      status_keluhan: row?.status_keluhan || '',
+      approval_status: row?.approval_status || '',
+      nama_cabang: row?.nama_cabang || '',
+      judul_keluhan: row?.judul_keluhan || '',
+      teknisi_nama: row?.teknisi_nama || '',
+      no_wa: row?.no_wa || '',
+      tanggal: row?.tanggal || '',
+      status_psb: row?.status_psb || '',
+      can_process: row?.can_process,
+      can_print_po: row?.can_print_po,
+      can_resend_po_link: row?.can_resend_po_link,
+      created_by_name: row?.created_by_name || row?.dibuat_oleh || '',
+      dibuat_oleh: row?.dibuat_oleh || ''
+    };
+    setDetailModal({
+      open: true,
+      loading: false,
+      technicalLoading: true,
+      data: seeded,
+      message: ''
+    });
+    await new Promise((resolve) => {
+      window.requestAnimationFrame(() => resolve());
+    });
+    if (detailRequestRef.current !== requestKey) return;
+
+    const fullResponse = await fetch(`./api/work-order/detail?id=${encodeURIComponent(String(idTiket || ''))}`, {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json' }
+    }).catch(() => null);
+    if (detailRequestRef.current !== requestKey) return;
+
+    if (!fullResponse) {
+      setDetailModal((current) => current.open ? { ...current, technicalLoading: false, message: 'Kesalahan koneksi saat mengambil detail Tiket.' } : current);
+      return;
+    }
+    const fullJson = await fullResponse.json().catch(() => null);
+    if (detailRequestRef.current !== requestKey) return;
+    if (!fullResponse.ok || !fullJson || fullJson.success === false) {
+      setDetailModal((current) => current.open ? { ...current, technicalLoading: false, message: fullJson?.message || 'Gagal mengambil detail Tiket.' } : current);
+      return;
+    }
+
+    setDetailModal((current) => current.open
+      ? {
+          open: true,
+          loading: false,
+          technicalLoading: false,
+          data: { ...(current.data || {}), ...(fullJson.data || {}) },
+          message: ''
+        }
+      : current);
+  }, [canDetailWo, showToast]);
+
+  const resendSohoPOLink = ReactLib.useCallback(async (row) => {
+    if (!canResendSohoPOLink) {
+      showToast('Anda tidak memiliki akses re-send link tanda tangan PO', 'error');
+      return;
+    }
+    const idTiket = Number(row?.id_tiket || row?.id_keluhan || 0);
+    if (!idTiket) {
+      showToast('ID tiket tidak valid', 'error');
+      return;
+    }
+    const approved = await askConfirm(
+      'Kirim ulang link PO?',
+      'Link tanda tangan PO akan dikirim ulang ke Branch Manager cabang pelanggan.',
+      'Kirim'
+    );
+    if (!approved) return;
+    const apiBase = getWorkOrderApiBase();
+    const response = await fetch(`${apiBase}/tiket-baru/soho-po-resend-link`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ id_tiket: idTiket })
+    }).catch(() => null);
+    if (!response) {
+      showToast('Kesalahan koneksi saat mengirim ulang link PO', 'error');
+      return;
+    }
+    const json = await response.json().catch(() => null);
+    if (!response.ok || !json || json.success === false) {
+      showToast(json?.message || 'Gagal mengirim ulang link tanda tangan PO', 'error');
+      return;
+    }
+    showToast(json.message || 'Link tanda tangan PO berhasil dikirim ulang', 'success');
+    fetchList(filters, { silent: true });
+    if (detailModal.open && detailModal.data) {
+      fetchDetail(detailModal.data);
+    }
+  }, [askConfirm, canResendSohoPOLink, detailModal.data, detailModal.open, fetchDetail, fetchList, filters, showToast]);
+
+  const fetchPelangganOptions = ReactLib.useCallback(async (search) => {
+    const keyword = String(search || '').trim();
+    if (!keyword) return [];
+    const query = new URLSearchParams();
+    query.set('search', keyword);
+    const response = await fetch(`./api/work-order/pelanggan-options?${query.toString()}`, {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json' }
+    }).catch(() => null);
+    if (!response) return [];
+    const json = await response.json().catch(() => null);
+    if (!response.ok || !json || json.success === false) return [];
+    return Array.isArray(json.data) ? json.data : [];
+  }, []);
+
+  const closeDetailModal = ReactLib.useCallback(() => {
+    detailRequestRef.current = 0;
+    setDetailModal({ open: false, loading: false, technicalLoading: false, data: null, message: '' });
+  }, []);
+
+  const submitProsesTiket = ReactLib.useCallback(async (row, teknisiId = '') => {
+    const kategori = String(row?.kategori_tiket || '').toLowerCase();
+    const isIkr = kategori === 'ikr';
+    const endpoint = isIkr ? './api/sales-order/process' : './api/work-order/process';
+    const payload = isIkr
+      ? {
+          id_psb: getIkrIdPsb(row),
+          teknisi_id: String(teknisiId || '').trim()
+        }
+      : {
+          id_keluhan: Number(row?.id_keluhan || row?.id_tiket || 0),
+          teknisi_id: String(teknisiId || '').trim()
+        };
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify(payload)
+    }).catch(() => null);
+    if (!response) {
+      showToast('Kesalahan koneksi ke server', 'error');
+      return false;
+    }
+    const json = await response.json().catch(() => null);
+    if (!response.ok || !json || json.success === false) {
+      showToast(json?.message || (isIkr ? 'Gagal memproses IKR' : 'Gagal memproses Tiket'), 'error');
+      return false;
+    }
+    setProcessModal(resetProcessModal());
+    detailRequestRef.current = 0;
+    setDetailModal((current) => current.open ? { open: false, loading: false, technicalLoading: false, data: null, message: '' } : current);
+    showToast(json.message || (isIkr ? 'IKR berhasil diproses' : 'Tiket berhasil diproses'), 'success');
+    fetchList(filters, { silent: true });
+    return true;
+  }, [fetchList, filters, getIkrIdPsb, resetProcessModal, showToast]);
+
+  ReactLib.useEffect(() => {
+    fetchSession();
+  }, [fetchSession]);
+
+  ReactLib.useEffect(() => {
+    const previous = previousFiltersRef.current;
+    const searchChanged = previous.search !== filters.search;
+    previousFiltersRef.current = filters;
+
+    if (!mountedRef.current) {
+      mountedRef.current = true;
+      fetchList(filters);
+      return undefined;
+    }
+
+    clearTimeout(searchDebounceRef.current);
+    if (searchChanged) {
+      searchDebounceRef.current = setTimeout(() => {
+        fetchList(filters);
+      }, 120);
+    } else {
+      fetchList(filters);
+    }
+    return () => clearTimeout(searchDebounceRef.current);
+  }, [filters, fetchList]);
+
+  ReactLib.useEffect(() => () => {
+    clearTimeout(searchDebounceRef.current);
+  }, []);
+
+  ReactLib.useEffect(() => {
+    if (!refreshTick) return;
+    if (detailModal.open || poPreview.open || contractPreview.open || corporateFBPreview.open || corporateFBUpload.open) return;
+    fetchList(filters, { silent: true, background: true });
+  }, [refreshTick]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  ReactLib.useEffect(() => {
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== 'visible') return;
+      if (detailModal.open || poPreview.open || contractPreview.open || corporateFBPreview.open || corporateFBUpload.open) return;
+      fetchList(filters, { silent: true, background: true });
+    }, 10000);
+    return () => window.clearInterval(timer);
+  }, [contractPreview.open, corporateFBPreview.open, corporateFBUpload.open, detailModal.open, fetchList, filters, poPreview.open]);
+
+  ReactLib.useEffect(() => {
+    if (!addModal.open || addModal.kategori !== 'gangguan') return undefined;
+    const keyword = String(addModal.search || '').trim();
+    if (!keyword) {
+      setAddModal((current) => ({ ...current, loading: false, options: [] }));
+      return undefined;
+    }
+    let cancelled = false;
+    const run = async () => {
+      setAddModal((current) => ({ ...current, loading: true }));
+      const items = await fetchPelangganOptions(addModal.search);
+      if (cancelled) return;
+      setAddModal((current) => ({ ...current, loading: false, options: items }));
+    };
+    const timer = window.setTimeout(run, 250);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [addModal.open, addModal.kategori, addModal.search, fetchPelangganOptions]);
+
+  ReactLib.useEffect(() => {
+    if (!processModal.open || !processModal.row) return undefined;
+    const canAssignCurrent = processModal.mode === 'ikr' ? canAssignIkr : canAssignTiketBaru;
+    if (!canAssignCurrent) return undefined;
+    let cancelled = false;
+    const run = async () => {
+      setProcessModal((current) => ({ ...current, loading: true, message: '' }));
+      const query = new URLSearchParams();
+      const cabangId = String(processModal.row?.cabang_raw || processModal.row?.cabang || '').trim();
+      if (cabangId) {
+        query.set('cabang', cabangId);
+      }
+      const response = await fetch(`./api/work-order/teknisi-options?${query.toString()}`, {
+        method: 'GET',
+        credentials: 'same-origin',
+        headers: { Accept: 'application/json' }
+      }).catch(() => null);
+      if (!response) {
+        if (!cancelled) {
+          setProcessModal((current) => ({ ...current, loading: false, message: 'Kesalahan koneksi ke server.' }));
+        }
+        return;
+      }
+      const json = await response.json().catch(() => null);
+      if (!response.ok || !json || json.success === false) {
+        if (!cancelled) {
+          setProcessModal((current) => ({ ...current, loading: false, message: json?.message || 'Gagal memuat teknisi.' }));
+        }
+        return;
+      }
+      if (!cancelled) {
+        setProcessModal((current) => ({
+          ...current,
+          loading: false,
+          teknisiOptions: Array.isArray(json.data) ? json.data : [],
+          message: ''
+        }));
+      }
+    };
+    run();
+    return () => {
+      cancelled = true;
+    };
+  }, [processModal.open, processModal.row, processModal.mode, canAssignIkr, canAssignTiketBaru]);
+
+  ReactLib.useEffect(() => {
+    if (!activationModal.open || !activationModal.row) return undefined;
+    let cancelled = false;
+    const run = async () => {
+      setActivationModal((current) => ({ ...current, loading: true, message: '' }));
+      const query = new URLSearchParams();
+      query.set('id_psb', String(activationModal.row?.referensi_id || activationModal.row?.id_psb || activationModal.row?.id_pelanggan || ''));
+      if (String(activationModal.mikrotik || '').trim()) {
+        query.set('mikrotik', String(activationModal.mikrotik || '').trim());
+      }
+      const response = await fetch(`./api/work-order/activation-options?${query.toString()}`, {
+        method: 'GET',
+        credentials: 'same-origin',
+        headers: { Accept: 'application/json' }
+      }).catch(() => null);
+      if (!response) {
+        if (!cancelled) {
+          setActivationModal((current) => ({ ...current, loading: false, message: 'Kesalahan koneksi ke server.' }));
+        }
+        return;
+      }
+      const json = await response.json().catch(() => null);
+      if (!response.ok || !json || json.success === false) {
+        if (!cancelled) {
+          setActivationModal((current) => ({ ...current, loading: false, message: json?.message || 'Gagal memuat opsi aktivasi.' }));
+        }
+        return;
+      }
+      if (!cancelled) {
+        const data = json.data || {};
+        const mikrotikList = Array.isArray(data.mikrotikList) ? data.mikrotikList : [];
+        const profilList = Array.isArray(data.profilList) ? data.profilList : [];
+        setActivationModal((current) => ({
+          ...current,
+          loading: false,
+          customer: data.customer || null,
+          mikrotikList,
+          profilList,
+          mikrotik: current.mikrotik || String(mikrotikList[0]?.id || ''),
+          profil: profilList.some((item) => String(item.id || item.value || '') === String(current.profil || ''))
+            ? current.profil
+            : String(profilList[0]?.id || profilList[0]?.value || ''),
+          message: ''
+        }));
+      }
+    };
+    run();
+    return () => {
+      cancelled = true;
+    };
+  }, [activationModal.open, activationModal.row, activationModal.mikrotik]);
+
+  const openAddModal = ReactLib.useCallback(() => {
+    setAddModal({
+      open: true,
+      submitting: false,
+      kategori: 'gangguan',
+      cabang: '',
+      search: '',
+      selected: null,
+      options: [],
+      loading: false,
+      judul: '',
+      isi: '',
+      noWa: '',
+      message: ''
+    });
+  }, []);
+
+  const handleProcess = ReactLib.useCallback(async (row) => {
+    if (!row) return;
+    const isIkr = String(row?.kategori_tiket || '').toLowerCase() === 'ikr';
+    const canAssignCurrent = isIkr ? canAssignIkr : canAssignTiketBaru;
+    if (canAssignCurrent) {
+      setProcessModal({
+        open: true,
+        row,
+        mode: isIkr ? 'ikr' : 'ticket',
+        loading: true,
+        submitting: false,
+        teknisiId: '',
+        teknisiOptions: [],
+        message: ''
+      });
+      return;
+    }
+    const confirmed = await askConfirm(
+      isIkr ? 'Proses IKR' : 'Proses Tiket',
+      isIkr ? 'Yakin ingin memproses IKR ini?' : 'Yakin ingin memproses tiket ini?',
+      'Ya, Proses'
+    );
+    if (!confirmed) return;
+    await submitProsesTiket(row);
+  }, [askConfirm, canAssignIkr, canAssignTiketBaru, submitProsesTiket]);
+
+  const openRejectModal = ReactLib.useCallback((row) => {
+    setRejectModal({
+      open: true,
+      row,
+      submitting: false,
+      alasanBatal: '',
+      message: ''
+    });
+  }, []);
+
+  const submitRejectIkr = ReactLib.useCallback(async () => {
+    const idPsb = Number(rejectModal.row?.referensi_id || rejectModal.row?.id_psb || rejectModal.row?.id_pelanggan || 0);
+    const alasanBatal = String(rejectModal.alasanBatal || '').trim();
+    if (!idPsb) {
+      setRejectModal((current) => ({ ...current, message: 'ID pelanggan tidak valid.' }));
+      return;
+    }
+    if (!alasanBatal) {
+      setRejectModal((current) => ({ ...current, message: 'Alasan batal wajib diisi.' }));
+      return;
+    }
+    setRejectModal((current) => ({ ...current, submitting: true, message: '' }));
+    const response = await fetch('./api/sales-order/reject', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({
+        id_psb: idPsb,
+        alasan_batal: alasanBatal
+      })
+    }).catch(() => null);
+    if (!response) {
+      setRejectModal((current) => ({ ...current, submitting: false, message: 'Kesalahan koneksi ke server.' }));
+      return;
+    }
+    const json = await response.json().catch(() => null);
+    if (!response.ok || !json || json.success === false) {
+      setRejectModal((current) => ({ ...current, submitting: false, message: json?.message || 'Gagal reject IKR.' }));
+      return;
+    }
+    setRejectModal(resetRejectModal());
+    detailRequestRef.current = 0;
+    setDetailModal((current) => current.open ? { open: false, loading: false, technicalLoading: false, data: null, message: '' } : current);
+    showToast(json.message || 'IKR berhasil direject', 'success');
+    fetchList(filters, { silent: true });
+  }, [fetchList, filters, rejectModal.alasanBatal, rejectModal.row, resetRejectModal, showToast]);
+
+  const openActivationModal = ReactLib.useCallback((row) => {
+    setActivationModal({
+      open: true,
+      row,
+      loading: true,
+      submitting: false,
+      mikrotik: '',
+      profil: '',
+      snOnt: String(row?.sn_onu || '').trim(),
+      onuId: String(row?.onu_id || '').trim(),
+      mikrotikList: [],
+      profilList: [],
+      customer: null,
+      message: ''
+    });
+  }, []);
+
+  const submitActivationIkr = ReactLib.useCallback(async () => {
+    const idPsb = Number(activationModal.row?.referensi_id || activationModal.row?.id_psb || activationModal.row?.id_pelanggan || 0);
+    const payload = {
+      id_psb: idPsb,
+      mikrotik: String(activationModal.mikrotik || '').trim(),
+      profil: String(activationModal.profil || '').trim(),
+      sn_ont: String(activationModal.snOnt || '').trim(),
+      onu_id: String(activationModal.onuId || '').trim()
+    };
+    if (!payload.id_psb) {
+      setActivationModal((current) => ({ ...current, message: 'ID pelanggan tidak valid.' }));
+      return;
+    }
+    if (!payload.mikrotik || !payload.profil || !payload.sn_ont || !payload.onu_id) {
+      setActivationModal((current) => ({ ...current, message: 'Data teknis wajib dilengkapi.' }));
+      return;
+    }
+    setActivationModal((current) => ({ ...current, submitting: true, message: '' }));
+    const response = await fetch('./api/work-order/activate', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify(payload)
+    }).catch(() => null);
+    if (!response) {
+      setActivationModal((current) => ({ ...current, submitting: false, message: 'Kesalahan koneksi ke server.' }));
+      return;
+    }
+    const json = await response.json().catch(() => null);
+    if (!response.ok || !json || json.success === false) {
+      setActivationModal((current) => ({ ...current, submitting: false, message: json?.message || 'Gagal menyimpan aktivasi IKR.' }));
+      return;
+    }
+    setActivationModal(resetActivationModal());
+    detailRequestRef.current = 0;
+    setDetailModal((current) => current.open ? { open: false, loading: false, technicalLoading: false, data: null, message: '' } : current);
+    showToast(json.message || 'Aktivasi IKR berhasil disimpan', 'success');
+    fetchList(filters, { silent: true });
+  }, [activationModal.mikrotik, activationModal.onuId, activationModal.profil, activationModal.row, activationModal.snOnt, fetchList, filters, resetActivationModal, showToast]);
+
+  const submitAddModal = ReactLib.useCallback(async () => {
+    const kategori = String(addModal.kategori || 'gangguan').toLowerCase();
+    const payload = {
+      id_pelanggan: kategori === 'gangguan' ? String(addModal.selected?.id_pelanggan || '').trim() : '',
+      kategori_tiket: kategori,
+      cabang: kategori === 'lainnya' ? String(addModal.cabang || '').trim() : '',
+      judul_keluhan: String(addModal.judul || '').trim(),
+      isi_keluhan: String(addModal.isi || '').trim(),
+      no_wa: kategori === 'gangguan' ? String(addModal.noWa || addModal.selected?.no_telp || '').trim() : ''
+    };
+    if (kategori === 'gangguan' && !payload.id_pelanggan) {
+      setAddModal((current) => ({ ...current, message: 'Pelanggan aktif wajib dipilih.' }));
+      return;
+    }
+    if (kategori === 'lainnya' && !payload.cabang) {
+      setAddModal((current) => ({ ...current, message: 'Cabang wajib dipilih.' }));
+      return;
+    }
+    if (!payload.judul_keluhan) {
+      setAddModal((current) => ({ ...current, message: 'Topik wajib diisi.' }));
+      return;
+    }
+    if (!payload.isi_keluhan) {
+      setAddModal((current) => ({ ...current, message: 'Isi tiket wajib diisi.' }));
+      return;
+    }
+
+    setAddModal((current) => ({ ...current, submitting: true, message: '' }));
+    const response = await fetch('./api/work-order/add', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify(payload)
+    }).catch(() => null);
+    if (!response) {
+      setAddModal((current) => ({ ...current, submitting: false, message: 'Kesalahan koneksi ke server.' }));
+      return;
+    }
+    const json = await response.json().catch(() => null);
+    if (!response.ok || !json || json.success === false) {
+      setAddModal((current) => ({ ...current, submitting: false, message: json?.message || 'Gagal menambah Tiket.' }));
+      return;
+    }
+    setAddModal({
+      open: false,
+      submitting: false,
+      kategori: 'gangguan',
+      cabang: '',
+      search: '',
+      selected: null,
+      options: [],
+      loading: false,
+      judul: '',
+      isi: '',
+      noWa: '',
+      message: ''
+    });
+    showToast(json.message || 'Tiket berhasil ditambahkan', 'success');
+    setFilters((current) => ({ ...current, page: 1 }));
+    fetchList({ ...filters, page: 1 }, { silent: true });
+  }, [addModal, fetchList, filters, showToast]);
+
+  const cabangOptionsForAdd = ReactLib.useMemo(() => {
+    const fromState = Array.isArray(state.cabangList) ? state.cabangList : [];
+    if (fromState.length) {
+      return fromState.map((item, index) => {
+        const idCabang = String(item?.id_cabang || item?.id || item?.value || '').trim();
+        const namaCabang = String(item?.nama_cabang || item?.nama || item?.label || idCabang || `Cabang ${index + 1}`).trim();
+        return idCabang ? { id: idCabang, nama: namaCabang } : null;
+      }).filter(Boolean);
+    }
+    const byRows = [];
+    const used = new Set();
+    (Array.isArray(state.rows) ? state.rows : []).forEach((row) => {
+      const idCabang = String(row?.cabang_raw || row?.cabang || row?.id_cabang || '').trim();
+      const namaCabang = String(row?.nama_cabang || row?.cabang_nama || idCabang).trim();
+      if (!idCabang || used.has(idCabang)) return;
+      used.add(idCabang);
+      byRows.push({ id: idCabang, nama: namaCabang || idCabang });
+    });
+    return byRows;
+  }, [state.cabangList, state.rows]);
+  const defaultSingleCabangId = ReactLib.useMemo(
+    () => (Array.isArray(cabangOptionsForAdd) && cabangOptionsForAdd.length === 1
+      ? String(cabangOptionsForAdd[0]?.id || '')
+      : ''),
+    [cabangOptionsForAdd]
+  );
+
+  const addModalContent = addModal.open ? h(ReactLib.Fragment, null, [
+    h('div', { className: 'form-grid', key: 'form' }, [
+      h('div', { className: 'form-group', key: 'kategori' }, [
+        h('label', { key: 'label' }, 'Kategori'),
+        h('select', {
+          value: addModal.kategori,
+          onChange: (event) => setAddModal((current) => ({
+            ...current,
+            kategori: event.target.value,
+            cabang: event.target.value === 'lainnya'
+              ? String(current.cabang || defaultSingleCabangId || '')
+              : '',
+            selected: null,
+            search: '',
+            noWa: '',
+            options: [],
+            message: ''
+          }))
+        }, [
+          h('option', { value: 'gangguan', key: 'gangguan' }, 'Gangguan'),
+          h('option', { value: 'lainnya', key: 'lainnya' }, 'Lainnya')
+        ])
+      ]),
+      addModal.kategori === 'gangguan' ? h('div', { className: 'form-group full', key: 'pelanggan' }, [
+        h('label', { key: 'label' }, 'Pelanggan Aktif'),
+        h('input', {
+          type: 'text',
+          placeholder: 'Cari ID pelanggan / nama pelanggan...',
+          value: addModal.search,
+          onChange: (event) => setAddModal((current) => ({
+            ...current,
+            search: event.target.value,
+            selected: current.selected && event.target.value === `${current.selected.id_pelanggan || ''} - ${current.selected.nama_pelanggan || ''}` ? current.selected : null,
+            message: ''
+          }))
+        }),
+        addModal.selected ? h('div', { className: 'sales-helper-text', key: 'selected' }, `${addModal.selected.id_pelanggan || '-'} • ${addModal.selected.nama_cabang || '-'} • ${addModal.selected.no_telp || '-'}`) : null,
+        !String(addModal.search || '').trim() ? h('div', { className: 'sales-helper-text', key: 'hint' }, 'Ketik ID pelanggan atau nama pelanggan untuk mencari.') : null,
+        addModal.loading ? h('div', { className: 'sales-helper-text', key: 'loading' }, 'Memuat pelanggan aktif...') : null,
+        !addModal.loading && addModal.options.length ? h('div', { className: 'sales-customer-results', key: 'results' }, addModal.options.map((item, index) => h('button', {
+          type: 'button',
+          className: 'sales-customer-option',
+          onClick: () => setAddModal((current) => ({
+            ...current,
+            selected: item,
+            search: `${item.id_pelanggan || ''} - ${item.nama_pelanggan || ''}`,
+            noWa: item.no_telp || '',
+            options: [],
+            message: ''
+          })),
+          key: `${item.id_pelanggan || index}`
+        }, [
+          h('strong', { key: 'title' }, `${item.id_pelanggan || '-'} - ${item.nama_pelanggan || 'Tanpa Nama'}`),
+          h('span', { key: 'meta' }, [item.nama_cabang || '', item.no_telp || ''].filter(Boolean).join(' | ') || '-')
+        ]))) : null,
+        !addModal.loading && String(addModal.search || '').trim() && !addModal.options.length ? h('div', { className: 'sales-helper-text', key: 'empty' }, 'Tidak ada pelanggan yang cocok dengan pencarian.') : null
+      ]) : null,
+      addModal.kategori === 'gangguan' ? h('div', { className: 'form-group full', key: 'wa' }, [
+        h('label', { key: 'label' }, 'No WhatsApp'),
+        h('input', {
+          type: 'text',
+          placeholder: 'Nomor WhatsApp pelanggan',
+          value: addModal.noWa,
+          onChange: (event) => setAddModal((current) => ({ ...current, noWa: event.target.value, message: '' }))
+        })
+      ]) : null,
+      addModal.kategori === 'lainnya' ? h('div', { className: 'form-group full', key: 'cabang' }, [
+        h('label', { key: 'label' }, 'Cabang'),
+        h('select', {
+          value: addModal.cabang,
+          onChange: (event) => setAddModal((current) => ({ ...current, cabang: event.target.value, message: '' }))
+        }, [
+          h('option', { value: '', key: 'empty' }, 'Pilih Cabang'),
+          ...(Array.isArray(cabangOptionsForAdd) ? cabangOptionsForAdd : []).map((item, index) => {
+            const idCabang = String(item?.id || '');
+            const namaCabang = String(item?.nama || idCabang || `Cabang ${index + 1}`);
+            return h('option', { value: idCabang, key: `${idCabang || index}` }, namaCabang);
+          })
+        ])
+      ]) : null,
+      h('div', { className: 'form-group full', key: 'judul' }, [
+        h('label', { key: 'label' }, 'Topik'),
+        h('input', {
+          type: 'text',
+          placeholder: 'Topik tiket',
+          value: addModal.judul,
+          onChange: (event) => setAddModal((current) => ({ ...current, judul: event.target.value, message: '' }))
+        })
+      ]),
+      h('div', { className: 'form-group full', key: 'isi' }, [
+        h('label', { key: 'label' }, 'Isi Tiket'),
+        h('textarea', {
+          placeholder: 'Isi tiket',
+          value: addModal.isi,
+          onChange: (event) => setAddModal((current) => ({ ...current, isi: event.target.value, message: '' }))
+        })
+      ]),
+      addModal.message ? h('div', { className: 'form-group full', key: 'msg' }, [
+        h('div', { className: 'alert-error-box' }, addModal.message)
+      ]) : null
+    ]),
+    h('div', { className: 'sales-modal-actions', key: 'footer' }, [
+      h('button', {
+        className: 'link-button',
+        type: 'button',
+        onClick: () => setAddModal({ open: false, submitting: false, kategori: 'gangguan', cabang: '', search: '', selected: null, options: [], loading: false, judul: '', isi: '', noWa: '', message: '' })
+      }, 'Batal'),
+      h('button', {
+        className: 'btn btn-primary',
+        type: 'button',
+        disabled: addModal.submitting,
+        onClick: submitAddModal
+      }, addModal.submitting ? 'Menyimpan...' : 'Tambah Tiket')
+    ])
+  ]) : null;
+
+  const processModalContent = processModal.open ? h(ReactLib.Fragment, null, [
+    processModal.loading ? h('div', { className: 'loading-state', key: 'loading' }, [
+      h('div', { className: 'loading-spinner', key: 'spinner' }),
+      h('div', { className: 'loading-copy', key: 'copy' }, [
+        h('strong', { key: 'title' }, 'Loading'),
+        h('span', { key: 'sub' }, 'Memuat daftar teknisi.')
+      ])
+    ]) : null,
+    processModal.message ? h('div', { className: 'error-state', key: 'error' }, [
+      h('h3', { key: 'title' }, 'Gagal memuat teknisi'),
+      h('p', { key: 'message' }, processModal.message)
+    ]) : null,
+    !processModal.loading && !processModal.message ? h('div', { className: 'form-grid', key: 'form' }, [
+      h('div', { className: 'form-group full', key: 'info' }, [
+        h('label', { key: 'label' }, 'Tiket'),
+        h('input', {
+          type: 'text',
+          value: processModal.mode === 'ikr'
+            ? `${processModal.row?.nama_pelanggan || '-'} - ${processModal.row?.id_pelanggan || '-'}`
+            : `${processModal.row?.nomor_tiket || '-'} - ${processModal.row?.judul_keluhan || '-'}`,
+          readOnly: true
+        })
+      ]),
+      h('div', { className: 'form-group full', key: 'teknisi' }, [
+        h('label', { key: 'label' }, 'Teknisi'),
+        h('select', {
+          value: processModal.teknisiId,
+          onChange: (event) => setProcessModal((current) => ({ ...current, teknisiId: event.target.value }))
+        }, [
+          h('option', { value: '', key: 'empty' }, 'Pilih Teknisi'),
+          ...processModal.teknisiOptions.map((item) => h('option', { value: String(item.id || ''), key: item.id || item.nama_user }, item.nama_user || '-'))
+        ])
+      ])
+    ]) : null,
+    h('div', { className: 'sales-modal-actions', key: 'footer' }, [
+      h('button', {
+        className: 'link-button',
+        type: 'button',
+        onClick: () => setProcessModal(resetProcessModal())
+      }, 'Batal'),
+      !processModal.loading && !processModal.message ? h('button', {
+        className: 'btn btn-primary',
+        type: 'button',
+        disabled: processModal.submitting,
+        onClick: async () => {
+          if (!processModal.teknisiId) {
+            showToast('Teknisi wajib dipilih', 'error');
+            return;
+          }
+          const confirmed = await askConfirm(
+            processModal.mode === 'ikr' ? 'Proses IKR' : 'Kirim ke Teknisi',
+            processModal.mode === 'ikr'
+              ? 'Yakin ingin memproses IKR ini?'
+              : 'Yakin ingin kirim tiket ini ke teknisi terpilih?',
+            processModal.mode === 'ikr' ? 'Ya, Proses' : 'Ya, Kirim'
+          );
+          if (!confirmed) return;
+          setProcessModal((current) => ({ ...current, submitting: true }));
+          const ok = await submitProsesTiket(processModal.row, processModal.teknisiId);
+          if (!ok) {
+            setProcessModal((current) => ({ ...current, submitting: false }));
+          }
+        }
+      }, processModal.submitting ? 'Menyimpan...' : (processModal.mode === 'ikr' ? 'Proses IKR' : 'Kirim ke Teknisi')) : null
+    ])
+  ]) : null;
+
+  const rejectModalContent = rejectModal.open ? h(ReactLib.Fragment, null, [
+    h('div', { className: 'form-grid', key: 'form' }, [
+      h('div', { className: 'form-group full', key: 'info' }, [
+        h('label', { key: 'label' }, 'Pelanggan'),
+        h('input', {
+          type: 'text',
+          readOnly: true,
+          value: `${rejectModal.row?.nama_pelanggan || '-'} - ${rejectModal.row?.id_pelanggan || '-'}`
+        })
+      ]),
+      h('div', { className: 'form-group full', key: 'alasan' }, [
+        h('label', { key: 'label' }, 'Alasan Batal'),
+        h('textarea', {
+          placeholder: 'Isi alasan pembatalan Sales Order / Tiket',
+          value: rejectModal.alasanBatal,
+          onChange: (event) => setRejectModal((current) => ({ ...current, alasanBatal: event.target.value, message: '' }))
+        })
+      ]),
+      rejectModal.message ? h('div', { className: 'form-group full', key: 'msg' }, [
+        h('div', { className: 'alert-error-box' }, rejectModal.message)
+      ]) : null
+    ]),
+    h('div', { className: 'sales-modal-actions', key: 'footer' }, [
+      h('button', {
+        className: 'link-button',
+        type: 'button',
+        onClick: () => setRejectModal(resetRejectModal())
+      }, 'Batal'),
+      h('button', {
+        className: 'btn btn-danger',
+        type: 'button',
+        disabled: rejectModal.submitting,
+        onClick: submitRejectIkr
+      }, rejectModal.submitting ? 'Menyimpan...' : 'Reject IKR')
+    ])
+  ]) : null;
+
+  const corporateFBUploadContent = corporateFBUpload.open ? h(ReactLib.Fragment, null, [
+    h('div', { className: 'form-grid', key: 'form' }, [
+      h('div', { className: 'form-group full', key: 'info' }, [
+        h('label', { key: 'label' }, 'Pelanggan Dedicated'),
+        h('input', {
+          type: 'text',
+          readOnly: true,
+          value: `${corporateFBUpload.row?.nama_pelanggan || '-'} - ${corporateFBUpload.row?.id_pelanggan || '-'}`
+        })
+      ]),
+      h('div', { className: 'form-group full', key: 'file' }, [
+        h('label', { key: 'label' }, 'Form Berlangganan Signed'),
+        h('label', {
+          className: corporateFBUpload.dragOver ? 'file-dropzone is-dragover' : 'file-dropzone',
+          key: 'dropzone',
+          onDragOver: (event) => {
+            event.preventDefault();
+            setCorporateFBUpload((current) => ({ ...current, dragOver: true }));
+          },
+          onDragLeave: (event) => {
+            event.preventDefault();
+            setCorporateFBUpload((current) => ({ ...current, dragOver: false }));
+          },
+          onDrop: (event) => {
+            event.preventDefault();
+            chooseCorporateFBFile(event.dataTransfer?.files?.[0] || null);
+          }
+        }, [
+          h('input', {
+            type: 'file',
+            accept: '.pdf,.jpg,.jpeg,.png,.webp,application/pdf,image/*',
+            onChange: (event) => chooseCorporateFBFile(event.target.files?.[0] || null),
+            key: 'input'
+          }),
+          h('span', { className: 'file-dropzone-icon', key: 'icon', 'aria-hidden': 'true' }, 'Upload'),
+          h('strong', { key: 'title' }, corporateFBUpload.file ? corporateFBUpload.file.name : 'Klik untuk browse atau drop file di sini'),
+          h('span', { key: 'sub' }, 'PDF, JPG, PNG, atau WEBP. Maksimal 25 MB.')
+        ]),
+        h('div', { className: 'sales-helper-text', key: 'help' }, corporateFBUpload.file ? `File siap diupload: ${corporateFBUpload.file.name}` : 'Upload file FB yang sudah ditandatangani pelanggan.')
+      ]),
+      corporateFBUpload.message ? h('div', { className: 'form-group full', key: 'msg' }, [
+        h('div', { className: 'alert-error-box' }, corporateFBUpload.message)
+      ]) : null
+    ]),
+    h('div', { className: 'sales-modal-actions', key: 'footer' }, [
+      h('button', {
+        className: 'link-button',
+        type: 'button',
+        onClick: () => setCorporateFBUpload({ open: false, row: null, file: null, submitting: false, message: '', dragOver: false })
+      }, 'Batal'),
+      h('button', {
+        className: 'btn btn-primary',
+        type: 'button',
+        disabled: corporateFBUpload.submitting,
+        onClick: submitCorporateFBUpload
+      }, corporateFBUpload.submitting ? 'Mengupload...' : 'Upload')
+    ])
+  ]) : null;
+
+  const activationModalContent = activationModal.open ? h(ReactLib.Fragment, null, [
+    activationModal.loading ? h('div', { className: 'loading-state', key: 'loading' }, [
+      h('div', { className: 'loading-spinner', key: 'spinner' }),
+      h('div', { className: 'loading-copy', key: 'copy' }, [
+        h('strong', { key: 'title' }, 'Loading'),
+        h('span', { key: 'sub' }, 'Menyiapkan data teknis aktivasi IKR.')
+      ])
+    ]) : null,
+    !activationModal.loading ? h(ReactLib.Fragment, { key: 'body' }, [
+      h('div', { className: 'sales-detail-grid', key: 'summary' }, [
+        detailCell('Pelanggan', activationModal.customer?.nama_pelanggan || '-'),
+        detailCell('ID Pelanggan', activationModal.customer?.id_pelanggan || '-'),
+        detailCell('Paket', activationModal.customer?.nama_paket || '-'),
+        detailCell('OLT', activationModal.customer?.nama_olt || '-'),
+        detailCell('Card OLT', activationModal.customer?.slot_card || '-'),
+        detailCell('Port OLT', activationModal.customer?.no_port || '-')
+      ]),
+      h('div', { className: 'form-grid', key: 'form' }, [
+        h('div', { className: 'form-group', key: 'mikrotik' }, [
+          h('label', { key: 'label' }, 'Mikrotik'),
+          h('select', {
+            value: activationModal.mikrotik,
+            onChange: (event) => setActivationModal((current) => ({
+              ...current,
+              mikrotik: event.target.value,
+              profil: '',
+              profilList: [],
+              message: ''
+            }))
+          }, [
+            h('option', { value: '', key: 'empty' }, 'Pilih Mikrotik'),
+            ...activationModal.mikrotikList.map((item) => h('option', { value: String(item.id || ''), key: item.id || item.nama }, item.nama || '-'))
+          ])
+        ]),
+        h('div', { className: 'form-group', key: 'profil' }, [
+          h('label', { key: 'label' }, 'Profil'),
+          h('select', {
+            value: activationModal.profil,
+            onChange: (event) => setActivationModal((current) => ({ ...current, profil: event.target.value, message: '' }))
+          }, [
+            h('option', { value: '', key: 'empty' }, 'Pilih Profil'),
+            ...activationModal.profilList.map((item) => h('option', { value: String(item.id || item.value || ''), key: item.id || item.value || item.nama }, item.nama || item.value || '-'))
+          ])
+        ]),
+        h('div', { className: 'form-group', key: 'sn' }, [
+          h('label', { key: 'label' }, 'SN ONU'),
+          h('input', {
+            type: 'text',
+            placeholder: 'Contoh: ZTEG12345678',
+            value: activationModal.snOnt,
+            onChange: (event) => setActivationModal((current) => ({ ...current, snOnt: String(event.target.value || '').toUpperCase(), message: '' }))
+          })
+        ]),
+        h('div', { className: 'form-group', key: 'onu' }, [
+          h('label', { key: 'label' }, 'ONU ID'),
+          h('input', {
+            type: 'number',
+            min: '1',
+            max: '120',
+            placeholder: '1 - 120',
+            value: activationModal.onuId,
+            onChange: (event) => setActivationModal((current) => ({ ...current, onuId: event.target.value, message: '' }))
+          })
+        ]),
+        activationModal.message ? h('div', { className: 'form-group full', key: 'msg' }, [
+          h('div', { className: 'alert-error-box' }, activationModal.message)
+        ]) : null
+      ]),
+      h('div', { className: 'sales-modal-actions', key: 'footer' }, [
+        h('button', {
+          className: 'link-button',
+          type: 'button',
+          onClick: () => setActivationModal(resetActivationModal())
+        }, 'Batal'),
+        h('button', {
+          className: 'btn btn-primary',
+          type: 'button',
+          disabled: activationModal.submitting,
+          onClick: submitActivationIkr
+        }, activationModal.submitting ? 'Menyimpan...' : 'Simpan Aktivasi')
+      ])
+    ]) : null
+  ]) : null;
+
+  const detailContent = (() => {
+    if (detailModal.loading) {
+      return h('div', { className: 'loading-state' }, [
+        h('div', { className: 'loading-spinner', key: 'spinner' }),
+        h('div', { className: 'loading-copy', key: 'copy' }, [
+          h('strong', { key: 'title' }, 'Loading'),
+          h('span', { key: 'sub' }, 'Mengambil detail Tiket.')
+        ])
+      ]);
+    }
+    if (detailModal.message && !detailModal.data) {
+      return h('div', { className: 'error-state' }, [
+        h('h3', { key: 'title' }, 'Gagal memuat detail'),
+        h('p', { key: 'message' }, detailModal.message)
+      ]);
+    }
+
+    const detail = detailModal.data || {};
+    const kategori = String(detail.kategori_tiket || '').toLowerCase();
+    const isSoho = isSohoTicket(detail);
+    const sohoPOSigned = isSohoPOSigned(detail);
+    const images = buildImageItems(detail, {
+      maskKtp: roleNormalized !== 'superuser',
+      includeIdentity: kategori === 'ikr'
+    });
+    const ikrStatusPsb = String(detail.status_psb || '').toLowerCase();
+    const ikrTechnicalReady = !!(String(detail.mikrotik || detail.mikrotik_id || '').trim() && String(detail.profil || detail.profil_id || '').trim() && String(detail.sn_onu || '').trim() && String(detail.onu_id || '').trim());
+    const ikrEvidenReady = !!(String(detail.eviden_redaman || '').trim() && String(detail.eviden_speedtest || '').trim() && String(detail.eviden_labelodp || '').trim());
+
+    const heroTitle = kategori === 'ikr'
+      ? (detail.nama_pelanggan || '-')
+      : (detail.judul_keluhan || detail.judul_tiket || 'Tiket');
+    const heroSub = kategori === 'ikr'
+      ? (detail.id_pelanggan || '-')
+      : (detail.nomor_tiket || '-');
+
+    return h('div', { className: 'detail-text-lg detail-wo-lg' }, [
+      detailModal.technicalLoading ? h('div', { className: 'sales-helper-text', style: { marginBottom: '10px' }, key: 'tech-loading' }, 'Memuat data teknis...') : null,
+      h('div', { className: 'sales-legacy-header', key: 'hero' }, [
+        h('div', { className: 'sales-legacy-avatar', key: 'avatar' }, (String(detail.nama_pelanggan || 'Tiket').split(/\s+/).filter(Boolean).slice(0, 2).map((part) => part.charAt(0).toUpperCase()).join('') || 'Tiket')),
+        h('div', { key: 'copy' }, [
+          h('div', { className: 'sales-legacy-name', key: 'name' }, heroTitle),
+          h('div', { className: 'sales-legacy-id', key: 'id' }, heroSub)
+        ])
+      ]),
+      h('div', { className: 'sales-doc-block', key: 'general' }, [
+        h('div', { className: 'sales-doc-head', key: 'head' }, [
+          h('div', { className: 'sales-section-mini-title', key: 'title' }, 'Data Umum')
+        ]),
+        h('div', { className: 'sales-detail-grid', key: 'grid' }, [
+          detailCell('Kategori', renderCategoryBadge(detail.kategori_tiket)),
+          detailCell('Status', renderStatusBadge(detail.status_keluhan, detail.approval_status)),
+          String(detail.approval_status || '').toLowerCase() === 'menunggu' ? detailCell('Approval', 'Menunggu Approve') : null,
+          String(detail.approval_status || '').toLowerCase() === 'disetujui' ? detailCell('Disetujui Oleh', detail.approval_by_name || '-') : null,
+          String(detail.approval_status || '').toLowerCase() === 'disetujui' && detail.approval_at ? detailCell('Tanggal Approve', detail.approval_at) : null,
+          ['ikr', 'corporate'].includes(kategori) ? detailCell('Marketing', detail.marketing_name || '-') : null,
+          detailCell(kategori === 'ikr' ? 'Validasi Oleh' : 'Dibuat Oleh', detail.created_by_name || detail.dibuat_oleh || '-'),
+          detailCell('Teknisi', detail.teknisi_nama || '-'),
+          detailCell('No WA', detail.no_wa || '-'),
+          detailCell('Isi Tiket', detail.isi_keluhan || '-', true),
+          detail.masalah ? detailCell('Masalah', detail.masalah, true) : null,
+          detail.penanganan ? detailCell('Penanganan', detail.penanganan, true) : null,
+          detail.alamat ? detailCell('Alamat', detail.alamat, true) : null
+        ])
+      ]),
+      h('div', { className: 'sales-doc-block', key: 'dates' }, [
+        h('div', { className: 'sales-doc-head', key: 'head' }, [
+          h('div', { className: 'sales-section-mini-title', key: 'title' }, 'Tanggal')
+        ]),
+        h('div', { className: 'sales-detail-grid', key: 'grid' }, [
+          detailCell('Tanggal Tiket', detail.tanggal || '-'),
+          detail.tanggal_proses ? detailCell('Tanggal Proses', detail.tanggal_proses) : null,
+          detail.tanggal_selesai ? detailCell('Tanggal Selesai', detail.tanggal_selesai) : null
+        ])
+      ]),
+      kategori === 'ikr' ? h('div', { className: 'sales-doc-block', key: 'technical' }, [
+        h('div', { className: 'sales-doc-head', key: 'head' }, [
+          h('div', { className: 'sales-section-mini-title', key: 'title' }, 'Data Teknis')
+        ]),
+        h('div', { className: 'sales-detail-grid', key: 'grid' }, [
+          detailCell('Paket', detail.nama_paket || '-'),
+          detailCell('Mikrotik', detail.nama_mikrotik || '-'),
+          detailCell('Profil', detail.nama_profil || '-'),
+          detailCell('Card OLT', detail.slot_card || '-'),
+          detailCell('Port OLT', detail.no_port || '-'),
+          detailCell('SN ONU', detail.sn_onu || '-'),
+          detailCell('ONU ID', detail.onu_id || '-'),
+          detailCell('VLAN ID', detail.vlan_id || '-'),
+          detailCell('PPPoE', detail.pppoe || '-'),
+          detailCell('Secret', detail.secret || '-'),
+          detailCell('ODP', ((detail.nomor_odp || '') && (detail.nama_odp || '')) ? `${detail.nomor_odp} - ${detail.nama_odp}` : (detail.nomor_odp || detail.nama_odp || '-'))
+        ])
+      ]) : null,
+      (kategori === 'ikr' && (images.length || detailModal.technicalLoading)) ? h('div', { className: 'sales-doc-block', key: 'docs' }, [
+        h('div', { className: 'sales-doc-head', key: 'head' }, [
+          h('div', { className: 'sales-section-mini-title sales-section-success', key: 'title' }, 'Dokumen'),
+          h('div', { className: 'sales-helper-text', key: 'sub' }, 'Dokumen registrasi dan lampiran tiket.')
+        ]),
+        images.length
+          ? h('div', { className: 'sales-detail-grid', key: 'grid' }, images.map((item, index) => h(LegacyPhotoCard, {
+            label: item.label,
+            path: item.url,
+            masked: !!item.masked,
+            onPreview: () => setImagePreview({ open: true, images, index }),
+            imageIndex: index,
+            key: `${item.label}-${index}`
+          })))
+          : h('div', { className: 'sales-photo-grid sales-photo-grid-3', key: 'skeleton-grid' }, [
+            h('div', { className: 'sales-photo-skeleton', key: 's1' }),
+            h('div', { className: 'sales-photo-skeleton', key: 's2' }),
+            h('div', { className: 'sales-photo-skeleton', key: 's3' })
+          ])
+      ]) : null,
+      h('div', { className: 'sales-modal-actions', key: 'footer' }, [
+        kategori === 'corporate' && !isSoho && canPrintCorporateFB ? h('button', {
+          className: 'btn btn-primary',
+          type: 'button',
+          onClick: () => openCorporateFBPreview(detail),
+          key: 'print-corporate-fb'
+        }, 'Cetak FB') : null,
+        kategori === 'corporate' && !isSoho && canUploadCorporateFB && !detail.corporate_fb_ready ? h('button', {
+          className: 'btn btn-primary',
+          type: 'button',
+          onClick: () => openCorporateFBUpload(detail),
+          key: 'upload-corporate-fb'
+        }, 'Upload FB Signed') : null,
+        isSoho && canSohoPreviewContract ? h('button', {
+          className: 'btn btn-primary',
+          type: 'button',
+          onClick: () => openSohoContractPreview(detail),
+          key: 'preview-contract'
+        }, 'Cetak Kontrak') : null,
+        isSoho && canResendSohoPOLink && !sohoPOSigned && detail.can_resend_po_link !== false ? h('button', {
+          className: 'btn btn-primary',
+          type: 'button',
+          onClick: () => resendSohoPOLink(detail),
+          key: 'resend-po'
+        }, 'Re-send Link TTD PO') : null,
+        isSoho && canPrintSohoPO && sohoPOSigned && detail.can_print_po !== false ? h('button', {
+          className: 'btn btn-primary',
+          type: 'button',
+          onClick: () => openSohoPOPreview(detail),
+          key: 'print-po'
+        }, 'Cetak PO') : null,
+        kategori === 'ikr' && ikrStatusPsb === '2' && canProcessIkr ? h('button', {
+          className: 'btn btn-primary',
+          type: 'button',
+          onClick: () => handleProcess(detail),
+          key: 'ikr-process'
+        }, canAssignIkr ? 'Proses IKR' : 'Sign / Proses IKR') : null,
+        kategori === 'ikr' && canRejectIkr && ['3', '2', '-1'].includes(ikrStatusPsb) ? h('button', {
+          className: 'btn btn-danger',
+          type: 'button',
+          onClick: () => openRejectModal(detail),
+          key: 'ikr-reject'
+        }, 'Reject IKR') : null,
+        kategori === 'ikr' && ikrStatusPsb === '1' && canActivateIkr && !ikrTechnicalReady ? h('button', {
+          className: 'btn btn-primary',
+          type: 'button',
+          onClick: () => openActivationModal(detail),
+          key: 'ikr-activate'
+        }, 'Aktivasi IKR') : null,
+        kategori === 'ikr' && ikrStatusPsb === '1' && ikrTechnicalReady && canPushOlt ? h('button', {
+          className: 'btn btn-primary',
+          type: 'button',
+          onClick: () => showToast('Configurasi ONU belum disambungkan ke API Go.', 'error'),
+          key: 'ikr-push'
+        }, 'Config ONT') : null,
+        kategori === 'ikr' && ikrStatusPsb === '1' && ikrTechnicalReady && canSubmitEviden && !ikrEvidenReady ? h('button', {
+          className: 'btn btn-primary',
+          type: 'button',
+          onClick: () => showToast('Submit Eviden IKR belum disambungkan ke API Go.', 'error'),
+          key: 'ikr-eviden'
+        }, 'Submit Eviden') : null,
+        kategori === 'ikr' && ikrStatusPsb === '-1' && ikrEvidenReady && canReviewEviden ? h('button', {
+          className: 'btn btn-primary',
+          type: 'button',
+          onClick: () => showToast('Review Eviden IKR belum disambungkan ke API Go.', 'error'),
+          key: 'ikr-review'
+        }, 'Review Eviden') : null,
+        kategori !== 'ikr' && detail.can_process ? h('button', {
+          className: 'btn btn-primary',
+          type: 'button',
+          onClick: () => handleProcess(detail),
+          key: 'process'
+        }, 'Proses Tiket') : null,
+        h('button', {
+          className: 'link-button',
+          type: 'button',
+          onClick: closeDetailModal,
+          key: 'close'
+        }, 'Tutup')
+      ])
+    ]);
+  })();
+
+  const rows = (state.rows || []).map((row, index) => {
+    const nomor = ((state.page - 1) * state.limit) + index + 1;
+    const kategori = String(row.kategori_tiket || '').toLowerCase();
+    const isSoho = isSohoTicket(row);
+    const sohoPOSigned = isSohoPOSigned(row);
+    const statusPsb = String(row.status_psb || '');
+    const technicalReady = !!(String(row.mikrotik_id || '').trim() && String(row.profil_id || '').trim() && String(row.sn_onu || '').trim() && String(row.onu_id || '').trim());
+    const evidenReady = !!(String(row.eviden_redaman || '').trim() && String(row.eviden_speedtest || '').trim() && String(row.eviden_labelodp || '').trim());
+    const actionButtons = [];
+
+    if (kategori === 'ikr') {
+      const idPsb = String(getIkrIdPsb(row) || '');
+      if (statusPsb === '2' && canProcessIkr) {
+        actionButtons.push(actionIcon(processActionSvg(), 'sales-icon-btn sales-icon-btn-process', canAssignIkr ? 'Proses IKR' : 'Sign / Proses IKR', () => handleProcess(row)));
+      }
+      if (canRejectIkr && ['2', '-1'].includes(statusPsb)) {
+        actionButtons.push(actionIcon('<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6L6 18"></path><path d="M6 6l12 12"></path></svg>', 'sales-icon-btn sales-icon-btn-reject', 'Reject IKR', () => openRejectModal(row)));
+      }
+      if (statusPsb === '1' && canActivateIkr && !technicalReady) {
+        actionButtons.push(actionIcon('<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v20"></path><path d="M2 12h20"></path></svg>', 'sales-icon-btn sales-icon-btn-approve', 'Aktivasi IKR', () => openActivationModal(row)));
+      }
+      if (statusPsb === '1' && technicalReady && canPushOlt) {
+        actionButtons.push(actionIcon('<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14"></path><path d="M5 12h14"></path><path d="M19 5l-2 2"></path><path d="M7 17l-2 2"></path></svg>', 'sales-icon-btn sales-icon-btn-process', 'Configurasi ONU', () => showToast(`Configurasi ONU ${idPsb || ''} belum disambungkan ke API Go.`, 'error')));
+      }
+      if (statusPsb === '1' && technicalReady && canSubmitEviden && !evidenReady) {
+        actionButtons.push(actionIcon('<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="17 8 12 3 7 8"></polyline><line x1="12" y1="3" x2="12" y2="15"></line></svg>', 'sales-icon-btn sales-icon-btn-approve', 'Submit Eviden IKR', () => showToast(`Submit Eviden ${idPsb || ''} belum disambungkan ke API Go.`, 'error')));
+      }
+      if (statusPsb === '-1' && evidenReady && canReviewEviden) {
+        actionButtons.push(actionIcon('<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7h18v10H3z"></path><circle cx="8.5" cy="11" r="1.5"></circle><path d="M21 15l-5-5L5 21"></path></svg>', 'sales-icon-btn sales-icon-btn-view', 'Review Eviden IKR', () => showToast(`Review Eviden ${idPsb || ''} belum disambungkan ke API Go.`, 'error')));
+      }
+      if (canDetailWo) {
+        actionButtons.push(actionIcon(imageActionSvg(), 'sales-icon-btn sales-icon-btn-view', 'Detail Tiket', () => fetchDetail(row)));
+      }
+    } else {
+      if (kategori === 'corporate' && !isSoho && canPrintCorporateFB) {
+        actionButtons.push(actionIcon(printActionSvg(), 'sales-icon-btn sales-icon-btn-view', 'Cetak FB', () => openCorporateFBPreview(row)));
+      }
+      if (kategori === 'corporate' && !isSoho && canUploadCorporateFB && !row.corporate_fb_ready) {
+        actionButtons.push(actionIcon('<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="17 8 12 3 7 8"></polyline><line x1="12" y1="3" x2="12" y2="15"></line></svg>', 'sales-icon-btn sales-icon-btn-approve', 'Upload FB Signed', () => openCorporateFBUpload(row)));
+      }
+      if (isSoho && canSohoPreviewContract) {
+        actionButtons.push(actionIcon(printActionSvg(), 'sales-icon-btn sales-icon-btn-contract', 'Cetak Kontrak', () => openSohoContractPreview(row)));
+      }
+      if (isSoho && canResendSohoPOLink && !sohoPOSigned && row.can_resend_po_link !== false) {
+        actionButtons.push(actionIcon(resendActionSvg(), 'sales-icon-btn sales-icon-btn-process', 'Re-send Link TTD PO', () => resendSohoPOLink(row)));
+      }
+      if (isSoho && canPrintSohoPO && sohoPOSigned && row.can_print_po !== false) {
+        actionButtons.push(actionIcon(printActionSvg(), 'sales-icon-btn sales-icon-btn-view', 'Cetak PO', () => openSohoPOPreview(row)));
+      }
+      if (String(row.status_keluhan || '').toLowerCase() === 'menunggu' && canProcessTiketBaru && row.can_process !== false) {
+        actionButtons.push(actionIcon(processActionSvg(), 'sales-icon-btn sales-icon-btn-process', 'Proses Tiket', () => handleProcess(row)));
+      }
+      if (String(row.status_keluhan || '').toLowerCase() === 'proses' && canCloseTiketBaru(row)) {
+        actionButtons.push(actionIcon('<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3"><path d="M20 6L9 17l-5-5"></path></svg>', 'sales-icon-btn sales-icon-btn-approve', 'Submit Eviden Tiket', () => showToast(`Aksi Submit Eviden Tiket ${row.nomor_tiket || ''} belum disambungkan ke API Go.`, 'error')));
+      }
+      if (canDetailWo) {
+        actionButtons.push(actionIcon(imageActionSvg(), 'sales-icon-btn sales-icon-btn-view', 'Detail', () => fetchDetail(row)));
+      }
+    }
+
+    return h('tr', { key: `${row.id_keluhan || index}` }, [
+      h('td', { key: 'no' }, String(nomor)),
+      h('td', { key: 'tanggal' }, row.tanggal || '-'),
+      h('td', { key: 'nomor_tiket' }, row.nomor_tiket || '-'),
+      h('td', { key: 'kategori' }, renderCategoryBadge(row.kategori_tiket)),
+      h('td', { key: 'pelanggan' }, [
+        h('div', { className: 'sales-name-stack', key: 'stack' }, [
+          h('strong', { key: 'name' }, row.nama_pelanggan || '-'),
+          h('span', { key: 'id' }, row.id_pelanggan || '-')
+        ])
+      ]),
+      h('td', { key: 'cabang' }, row.nama_cabang || '-'),
+      h('td', { key: 'judul' }, row.judul_keluhan || '-'),
+      h('td', { key: 'status' }, renderStatusBadge(row.status_keluhan, row.approval_status)),
+      h('td', { key: 'teknisi' }, row.teknisi_nama || '-'),
+      h('td', { key: 'wa' }, row.no_wa || '-'),
+      h('td', { key: 'action', style: { textAlign: 'right' } }, h('div', { className: 'sales-actions sales-actions-right' }, actionButtons))
+    ]);
+  });
+
+  return h(ReactLib.Fragment, null, [
+    h('div', { className: 'section-card sales-card' }, [
+      h('div', { className: 'sc-head', key: 'head' }, [
+        h('div', { key: 'copy' }, [
+          h('div', { className: 'sc-title', key: 'title' }, 'Tiket Baru'),
+          null
+        ]),
+        canAddWo ? h('button', {
+          type: 'button',
+          className: 'btn btn-primary',
+          onClick: openAddModal,
+          key: 'add'
+        }, '+ Tambah Tiket') : null
+      ]),
+      h('div', { className: 'sales-card-body', key: 'body' }, [
+      h('div', { className: 'sales-toolbar', key: 'toolbar' }, [
+        h('input', {
+          className: 'sales-input sales-grow',
+          type: 'text',
+          placeholder: 'Cari nomor tiket / ID pelanggan / judul...',
+          value: filters.search,
+          onChange: (event) => setFilters((current) => ({ ...current, search: event.target.value, page: 1 }))
+        }),
+        h('select', {
+          className: 'sales-select sales-select-small',
+          value: String(filters.limit),
+          onChange: (event) => setFilters((current) => ({ ...current, limit: Number(event.target.value || 10), page: 1 }))
+        }, [10, 25, 50, 100].map((limit) => h('option', { value: String(limit), key: limit }, String(limit)))),
+        h('select', {
+          className: 'sales-select',
+          value: filters.kategori,
+          onChange: (event) => setFilters((current) => ({ ...current, kategori: event.target.value, page: 1 }))
+        }, [
+          h('option', { value: '', key: 'all' }, 'Semua Kategori'),
+          ...state.kategoriList.map((item) => h('option', { value: item.id || '', key: item.id || item.nama }, item.nama || '-'))
+        ])
+      ]),
+      state.status === 'loading' ? h('div', { className: 'loading-state', style: { marginBottom: '14px' } }, [
+        h('div', { className: 'loading-spinner', key: 'spinner' }),
+        h('div', { className: 'loading-copy', key: 'copy' }, [
+          h('strong', { key: 'title' }, 'Loading'),
+          h('span', { key: 'sub' }, 'Memuat data Tiket Baru.')
+        ])
+      ]) : null,
+      state.status === 'unauthorized'
+        ? h('div', { className: 'error-state' }, [
+            h('h3', { key: 'title' }, 'Sesi belum tersedia'),
+            h('p', { key: 'message' }, state.message),
+            h('div', { className: 'action-row', key: 'actions' }, [
+              h('button', { className: 'link-button', type: 'button', onClick: () => { window.location.href = './login.html'; }, key: 'login' }, 'Masuk')
+            ])
+          ])
+        : state.status === 'error'
+          ? h('div', { className: 'error-state' }, [
+              h('h3', { key: 'title' }, 'Gagal memuat Tiket Baru'),
+              h('p', { key: 'message' }, state.message),
+              h('div', { className: 'action-row', key: 'actions' }, [
+                h('button', { className: 'link-button', type: 'button', onClick: () => fetchList(filters), key: 'retry' }, 'Muat Ulang')
+              ])
+            ])
+          : h('div', { className: 'table-wrap' }, [
+              h('div', { className: 'sales-footer-text', style: { padding: '12px 0 10px' }, key: 'summary' }, `Tiket baru: ${state.totalData}`),
+              h('table', { className: 'table sales-table' }, [
+                h('thead', { key: 'thead' }, [
+                  h('tr', { key: 'head' }, ['No', 'Tanggal', 'Nomor Tiket', 'Kategori', 'Nama Pelanggan', 'Cabang', 'Judul Keluhan', 'Status', 'Teknisi', 'No WA', 'Action'].map((label) => h('th', { key: label }, label)))
+                ]),
+                h('tbody', { key: 'tbody' }, rows.length ? rows : [
+                  h('tr', { key: 'empty' }, [
+                    h('td', { colSpan: 11, className: 'muted', style: { textAlign: 'center', padding: '20px' } }, 'Belum ada Tiket aktif.')
+                  ])
+                ])
+              ])
+            ]),
+      h('div', { className: 'sales-footer', key: 'footer' }, [
+        h('div', { className: 'sales-footer-text', key: 'info', dangerouslySetInnerHTML: { __html: `Halaman <strong>${state.page}</strong> dari <strong>${state.totalPage}</strong> • Total Data: <strong>${state.totalData}</strong>` } }),
+        h(Pagination, {
+          page: state.page,
+          totalPage: state.totalPage,
+          onPageChange: (value) => setFilters((current) => ({ ...current, page: value }))
+        })
+      ]),
+      ]),
+    ]),
+    detailModal.open ? h(Modal, {
+      title: 'Detail Tiket',
+      subtitle: detailModal.data?.created_by_name || detailModal.data?.dibuat_oleh || '',
+      content: detailContent,
+      cardClassName: 'modal-card modal-card-wo-detail',
+      onClose: closeDetailModal
+    }) : null,
+    poPreview.open ? h(POPreviewModal, {
+      url: poPreview.url,
+      loading: poPreview.loading,
+      onClose: () => {
+        setPoPreview({ open: false, loading: false, url: '', title: '' });
+        fetchList(filters, { silent: true });
+      },
+      onLoaded: () => {
+        setPoPreview((current) => ({ ...current, loading: false }));
+        fetchList(filters, { silent: true });
+      },
+      key: 'po-preview-modal'
+    }) : null,
+    contractPreview.open ? h(POPreviewModal, {
+      url: contractPreview.url,
+      loading: contractPreview.loading,
+      title: 'Preview Kontrak Berlangganan',
+      subtitle: 'Kontrak dibuka di dalam aplikasi',
+      loadingText: 'Menyiapkan preview kontrak.',
+      frameTitle: 'Kontrak Berlangganan Netsmile SOHO',
+      onClose: () => {
+        setContractPreview({ open: false, loading: false, url: '', title: '' });
+      },
+      onLoaded: () => {
+        setContractPreview((current) => ({ ...current, loading: false }));
+      },
+      key: 'contract-preview-modal'
+    }) : null,
+    corporateFBPreview.open ? h(POPreviewModal, {
+      url: corporateFBPreview.url,
+      loading: corporateFBPreview.loading,
+      title: 'Preview Form Berlangganan Dedicated',
+      subtitle: 'FB dibuka di dalam aplikasi',
+      loadingText: 'Menyiapkan preview FB.',
+      frameTitle: 'Form Berlangganan Dedicated',
+      onClose: () => {
+        setCorporateFBPreview({ open: false, loading: false, url: '', title: '' });
+      },
+      onLoaded: () => {
+        setCorporateFBPreview((current) => ({ ...current, loading: false }));
+      },
+      key: 'corporate-fb-preview-modal'
+    }) : null,
+    corporateFBUpload.open ? h(Modal, {
+      title: 'Upload FB Dedicated',
+      subtitle: corporateFBUpload.row?.nomor_tiket || '',
+      content: corporateFBUploadContent,
+      onClose: () => setCorporateFBUpload({ open: false, row: null, file: null, submitting: false, message: '', dragOver: false })
+    }) : null,
+    addModal.open ? h(Modal, {
+      title: 'Tambah Tiket',
+      subtitle: 'Buat tiket baru secara manual',
+      content: addModalContent,
+      onClose: () => setAddModal({ open: false, submitting: false, kategori: 'gangguan', cabang: '', search: '', selected: null, options: [], loading: false, judul: '', isi: '', noWa: '', message: '' })
+    }) : null,
+    processModal.open ? h(Modal, {
+      title: processModal.mode === 'ikr' ? 'Proses IKR' : 'Proses Tiket',
+      subtitle: processModal.mode === 'ikr' ? (processModal.row?.id_pelanggan || '') : (processModal.row?.nomor_tiket || ''),
+      content: processModalContent,
+      onClose: () => setProcessModal(resetProcessModal())
+    }) : null,
+    rejectModal.open ? h(Modal, {
+      title: 'Reject IKR',
+      subtitle: rejectModal.row?.id_pelanggan || '',
+      content: rejectModalContent,
+      onClose: () => setRejectModal(resetRejectModal())
+    }) : null,
+    activationModal.open ? h(Modal, {
+      title: 'Aktivasi IKR',
+      subtitle: activationModal.row?.id_pelanggan || '',
+      content: activationModalContent,
+      onClose: () => setActivationModal(resetActivationModal())
+    }) : null,
+    imagePreview.open ? h(GalleryPreviewModal, { images: imagePreview.images, initialIndex: imagePreview.index, onClose: () => setImagePreview({ open: false, images: [], index: 0 }) }) : null
+  ]);
+}
+
+
+

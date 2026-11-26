@@ -1,0 +1,1249 @@
+package controllers
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"superspace/rest-api-go/models"
+	"superspace/rest-api-go/utils"
+)
+
+type WorkOrderController struct {
+	App *models.AppContext
+}
+
+type workOrderActivationRequest struct {
+	IDPsb    int    `json:"id_psb"`
+	Mikrotik string `json:"mikrotik"`
+	Profil   string `json:"profil"`
+	SNOnt    string `json:"sn_ont"`
+	ONUId    string `json:"onu_id"`
+}
+
+type workOrderApproveEvidenRequest struct {
+	IDPsb int `json:"id_psb"`
+}
+
+type workOrderPushOLTRequest struct {
+	IDPsb int `json:"id_psb"`
+}
+
+func NewWorkOrderController(app *models.AppContext) *WorkOrderController {
+	return &WorkOrderController{App: app}
+}
+
+func (c *WorkOrderController) List(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		utils.Error(w, http.StatusMethodNotAllowed, "Method tidak diizinkan", nil)
+		return
+	}
+	user := utils.CurrentUser(r)
+	if user == nil || user.ID <= 0 {
+		utils.Error(w, http.StatusUnauthorized, "Token login tidak valid", nil)
+		return
+	}
+	if err := utils.RequireAccessKey(r.Context(), c.App.DB, user, "page.work-order"); err != nil {
+		utils.Error(w, http.StatusForbidden, err.Error(), nil)
+		return
+	}
+
+	page := maxInt(1, parseInt(r.URL.Query().Get("page"), 1))
+	limit := maxInt(1, parseInt(r.URL.Query().Get("limit"), 10))
+	offset := (page - 1) * limit
+	search := strings.TrimSpace(r.URL.Query().Get("search"))
+	cabang := strings.TrimSpace(r.URL.Query().Get("cabang"))
+	marketing := strings.TrimSpace(r.URL.Query().Get("marketing"))
+	scope := utils.CurrentScope(r.Context(), c.App.DB, user, "work_order")
+
+	conditions := []string{
+		"(p.alasan_batal IS NULL OR TRIM(p.alasan_batal) = '')",
+		"p.status_berlangganan = '-2'",
+		"v.status_psb IN ('2', '1', '-1')",
+	}
+	args := make([]interface{}, 0)
+	if scope == "none" {
+		conditions = append(conditions, "1 = 0")
+	}
+	if strings.TrimSpace(user.Perusahaan) != "" {
+		conditions = append(conditions, "v.perusahaan = ?")
+		args = append(args, strings.TrimSpace(user.Perusahaan))
+	}
+	branchIDs, allBranches := utils.AccessibleBranchIDs(user)
+	if !allBranches {
+		if len(branchIDs) == 0 {
+			conditions = append(conditions, "1 = 0")
+		} else {
+			placeholders := make([]string, 0, len(branchIDs))
+			for _, id := range branchIDs {
+				placeholders = append(placeholders, "?")
+				args = append(args, fmt.Sprintf("%d", id))
+			}
+			conditions = append(conditions, "v.cabang IN ("+strings.Join(placeholders, ",")+")")
+		}
+	}
+	if cabang != "" {
+		if !utils.BranchAllowed(user, cabang) {
+			utils.Error(w, http.StatusForbidden, "Anda tidak memiliki akses ke cabang ini", nil)
+			return
+		}
+		conditions = append(conditions, "v.cabang = ?")
+		args = append(args, cabang)
+	}
+	if marketing != "" {
+		conditions = append(conditions, "v.namamarketing = ?")
+		args = append(args, marketing)
+	}
+	if scope == "own_marketing" {
+		conditions = append(conditions, "v.marketing = ?")
+		args = append(args, fmt.Sprintf("%d", user.ID))
+	}
+	if scope == "own_teknisi" {
+		conditions = append(conditions, "(p.teknisi_penarikan IS NULL OR TRIM(p.teknisi_penarikan) = '' OR p.teknisi_penarikan = '0' OR p.teknisi_penarikan = ?)")
+		args = append(args, fmt.Sprintf("%d", user.ID))
+	}
+	if search != "" {
+		searchLike := "%" + search + "%"
+		conditions = append(conditions, "(v.nama_pelanggan LIKE ? OR v.id_pelanggan LIKE ?)")
+		args = append(args, searchLike, searchLike)
+	}
+
+	whereClause := " WHERE " + strings.Join(conditions, " AND ")
+	viewName := "v_pelanggan_all v LEFT JOIN tb_pelanggan p ON p.id_psb = v.id_psb"
+
+	var totalData int
+	if err := c.App.DB.QueryRowContext(r.Context(), "SELECT COUNT(*) FROM "+viewName+whereClause, args...).Scan(&totalData); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal menghitung data work order", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	totalPage := 1
+	if totalData > 0 {
+		totalPage = (totalData + limit - 1) / limit
+	}
+
+	query := `
+		SELECT 
+			v.*,
+			p.status_berlangganan AS status_berlangganan_raw,
+			p.mikrotik,
+			p.profil,
+			p.eviden_redaman,
+			p.eviden_speedtest,
+			p.eviden_labelodp,
+			p.teknisi_penarikan,
+			p.alasan_batal
+		FROM ` + viewName + whereClause + `
+		ORDER BY v.id_psb DESC
+		LIMIT ? OFFSET ?
+	`
+	listArgs := append(append([]interface{}{}, args...), limit, offset)
+	rows, err := c.App.DB.QueryContext(r.Context(), query, listArgs...)
+	if err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal mengambil daftar work order", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	defer rows.Close()
+
+	items := make([]map[string]interface{}, 0)
+	for rows.Next() {
+		cols, err := rows.Columns()
+		if err != nil {
+			utils.Error(w, http.StatusInternalServerError, "Gagal membaca daftar work order", map[string]interface{}{"detail": err.Error()})
+			return
+		}
+		values := make([]interface{}, len(cols))
+		valuePtrs := make([]interface{}, len(cols))
+		for i := range cols {
+			valuePtrs[i] = &values[i]
+		}
+		if err := rows.Scan(valuePtrs...); err != nil {
+			utils.Error(w, http.StatusInternalServerError, "Gagal membaca daftar work order", map[string]interface{}{"detail": err.Error()})
+			return
+		}
+		row := map[string]interface{}{}
+		for i, col := range cols {
+			if b, ok := values[i].([]byte); ok {
+				row[col] = string(b)
+			} else {
+				row[col] = values[i]
+			}
+		}
+		statusPsb := strings.TrimSpace(fmt.Sprintf("%v", row["status_psb"]))
+		status := "<font color=blue>Process</font>"
+		ikrLabel := "<font color=blue>Work Order <font color='red'>(Proses Penarikan & Aktivasi)</font>"
+		if statusPsb == "2" {
+			ikrLabel = "<font color=blue>Survey <font color='red'>(Siap Masuk WO Baru)</font>"
+		}
+		if statusPsb == "-1" {
+			ikrLabel = "<font color=blue>Work Order <font color='red'>(Menunggu Approve Eviden)</font>"
+		}
+		row["status"] = status
+		row["ikr"] = ikrLabel
+		items = append(items, row)
+	}
+
+	cabangList, err := c.fetchCabangOptions(r, user)
+	if err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal mengambil opsi cabang", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	marketingList, err := c.fetchMarketingOptions(r, user)
+	if err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal mengambil opsi marketing", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+
+	utils.Success(w, "Daftar work order", map[string]interface{}{
+		"page":          page,
+		"limit":         limit,
+		"totalData":     totalData,
+		"totalPage":     totalPage,
+		"data":          items,
+		"cabangList":    cabangList,
+		"marketingList": marketingList,
+	})
+}
+
+func (c *WorkOrderController) Detail(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		utils.Error(w, http.StatusMethodNotAllowed, "Method tidak diizinkan", nil)
+		return
+	}
+	user := utils.CurrentUser(r)
+	if user == nil || user.ID <= 0 {
+		utils.Error(w, http.StatusUnauthorized, "Token login tidak valid", nil)
+		return
+	}
+	if err := utils.RequireAccessKey(r.Context(), c.App.DB, user, "page.work-order"); err != nil {
+		utils.Error(w, http.StatusForbidden, err.Error(), nil)
+		return
+	}
+
+	idStr := strings.TrimSpace(strings.TrimPrefix(r.URL.Path, "/api/v1/work-order/"))
+	if idStr == "" || strings.Contains(idStr, "/") || idStr == "activation-options" {
+		utils.Error(w, http.StatusBadRequest, "ID work order tidak valid", nil)
+		return
+	}
+	idPsb, err := strconv.Atoi(idStr)
+	if err != nil || idPsb <= 0 {
+		utils.Error(w, http.StatusBadRequest, "ID work order tidak valid", nil)
+		return
+	}
+	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("basic")), "1") || strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("mode")), "basic") {
+		scope := normalizeScope(utils.CurrentScope(r.Context(), c.App.DB, user, "work_order"))
+		rows, err := c.App.DB.QueryContext(r.Context(), `
+			SELECT
+				p.*,
+				COALESCE(v.id_pelanggan, '') AS id_pelanggan,
+				COALESCE(v.nama_pelanggan, '') AS nama_pelanggan,
+				COALESCE(v.alamat, '') AS alamat,
+				COALESCE(v.no_telp, '') AS no_wa,
+				COALESCE(v.cabang, '') AS cabang,
+				COALESCE(v.nama_cabang, '') AS nama_cabang,
+				COALESCE(v.marketing, '') AS marketing,
+				COALESCE(v.namamarketing, '') AS marketing_name,
+				COALESCE(v.nama_paket, '') AS nama_paket,
+				COALESCE(v.status_psb, '') AS status_psb
+			FROM tb_pelanggan p
+			LEFT JOIN v_pelanggan_all v ON v.id_psb = p.id_psb
+			WHERE p.id_psb = ? AND p.na = '0'
+			LIMIT 1
+		`, idPsb)
+		if err != nil {
+			utils.Error(w, http.StatusInternalServerError, "Gagal mengambil detail work order", map[string]interface{}{"detail": err.Error()})
+			return
+		}
+		defer rows.Close()
+		if !rows.Next() {
+			utils.Error(w, http.StatusNotFound, "Detail work order tidak ditemukan", nil)
+			return
+		}
+		record, err := scanRowsToMap(rows)
+		if err != nil {
+			utils.Error(w, http.StatusInternalServerError, "Gagal membaca detail work order", map[string]interface{}{"detail": err.Error()})
+			return
+		}
+		if !utils.BranchAllowed(user, asString(record["cabang"])) {
+			utils.Error(w, http.StatusForbidden, "Anda tidak memiliki akses ke cabang ini", nil)
+			return
+		}
+		if !salesScopeAllowsRecord(scope, user, asString(record["marketing"]), asString(record["teknisi_penarikan"])) {
+			utils.Error(w, http.StatusForbidden, "Anda tidak memiliki akses ke data ini", nil)
+			return
+		}
+		utils.Success(w, "Detail work order (basic)", record)
+		return
+	}
+
+	salesOrderController := NewSalesOrderController(c.App)
+	cloned := r.Clone(r.Context())
+	cloned.URL.Path = "/api/v1/sales-order/" + idStr
+	salesOrderController.Detail(w, cloned)
+}
+
+func (c *WorkOrderController) ActivationOptions(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		utils.Error(w, http.StatusMethodNotAllowed, "Method tidak diizinkan", nil)
+		return
+	}
+	user := utils.CurrentUser(r)
+	if user == nil || user.ID <= 0 {
+		utils.Error(w, http.StatusUnauthorized, "Token login tidak valid", nil)
+		return
+	}
+	if err := utils.RequireAccessKey(r.Context(), c.App.DB, user, "action.work-order.activate"); err != nil {
+		utils.Error(w, http.StatusForbidden, "Anda tidak memiliki akses aktivasi IKR", nil)
+		return
+	}
+
+	idPsb := parseInt(r.URL.Query().Get("id_psb"), 0)
+	mikrotikID := strings.TrimSpace(r.URL.Query().Get("mikrotik"))
+	skipONU := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("skip_onu")), "1") || strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("skip_onu")), "true")
+	if idPsb <= 0 {
+		utils.Error(w, http.StatusUnprocessableEntity, "ID pelanggan tidak valid", nil)
+		return
+	}
+
+	query := `
+		SELECT
+			p.id_psb,
+			p.id_pelanggan,
+			p.nama_pelanggan,
+			COALESCE(p.cabang, '') AS cabang,
+			COALESCE(p.olt, '') AS olt,
+			COALESCE(pk.nama_paket, '') AS nama_paket,
+			COALESCE(o.nama_olt, '') AS nama_olt,
+			COALESCE(oc.slot_card, '') AS slot_card,
+			COALESCE(op.no_port, '') AS no_port
+		FROM tb_pelanggan p
+		LEFT JOIN tb_paket pk ON CONVERT(p.paket USING utf8mb4) COLLATE utf8mb4_unicode_ci = CONVERT(pk.id_paket USING utf8mb4) COLLATE utf8mb4_unicode_ci
+		LEFT JOIN data_olt_card oc ON CONVERT(p.card_olt USING utf8mb4) COLLATE utf8mb4_unicode_ci = CONVERT(oc.id_card USING utf8mb4) COLLATE utf8mb4_unicode_ci
+		LEFT JOIN data_olt_port op ON CONVERT(p.port_olt USING utf8mb4) COLLATE utf8mb4_unicode_ci = CONVERT(op.id_port USING utf8mb4) COLLATE utf8mb4_unicode_ci
+		LEFT JOIN data_olt o ON CONVERT(p.olt USING utf8mb4) COLLATE utf8mb4_unicode_ci = CONVERT(o.id_olt USING utf8mb4) COLLATE utf8mb4_unicode_ci
+		WHERE p.id_psb = ? AND p.na = '0'
+		LIMIT 1
+	`
+	var customer struct {
+		IDPsb         int
+		IDPelanggan   string
+		NamaPelanggan string
+		Cabang        string
+		OLT           string
+		NamaPaket     string
+		NamaOLT       string
+		SlotCard      string
+		NoPort        string
+	}
+	err := c.App.DB.QueryRowContext(r.Context(), query, idPsb).Scan(
+		&customer.IDPsb,
+		&customer.IDPelanggan,
+		&customer.NamaPelanggan,
+		&customer.Cabang,
+		&customer.OLT,
+		&customer.NamaPaket,
+		&customer.NamaOLT,
+		&customer.SlotCard,
+		&customer.NoPort,
+	)
+	if err == sql.ErrNoRows {
+		utils.Error(w, http.StatusNotFound, "Data pelanggan tidak ditemukan", nil)
+		return
+	}
+	if err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal mengambil data pelanggan", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	if !utils.BranchAllowed(user, customer.Cabang) {
+		utils.Error(w, http.StatusForbidden, "Anda tidak memiliki akses ke cabang ini", nil)
+		return
+	}
+
+	mikrotikRows, err := c.App.DB.QueryContext(r.Context(), `
+		SELECT id_mikrotik, nama_mikrotik
+		FROM tbl_mikrotik
+		WHERE na = '0' AND cabang = ?
+		ORDER BY nama_mikrotik ASC
+	`, customer.Cabang)
+	if err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal mengambil daftar mikrotik", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	defer mikrotikRows.Close()
+	mikrotikList := make([]map[string]interface{}, 0)
+	for mikrotikRows.Next() {
+		var id, nama string
+		if err := mikrotikRows.Scan(&id, &nama); err != nil {
+			utils.Error(w, http.StatusInternalServerError, "Gagal membaca daftar mikrotik", map[string]interface{}{"detail": err.Error()})
+			return
+		}
+		mikrotikList = append(mikrotikList, map[string]interface{}{"id": id, "nama": nama})
+	}
+
+	profilQuery := `
+		SELECT id_profile, nama_profil
+		FROM mikrotik_profil
+		WHERE na = '0' AND cabang = ?
+	`
+	profilArgs := []interface{}{customer.Cabang}
+	if mikrotikID != "" {
+		profilQuery += " AND mikrotik = ?"
+		profilArgs = append(profilArgs, mikrotikID)
+	}
+	profilQuery += " ORDER BY nama_profil ASC"
+	profilRows, err := c.App.DB.QueryContext(r.Context(), profilQuery, profilArgs...)
+	if err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal mengambil daftar profil", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	defer profilRows.Close()
+	profilList := make([]map[string]interface{}, 0)
+	for profilRows.Next() {
+		var id, nama string
+		if err := profilRows.Scan(&id, &nama); err != nil {
+			utils.Error(w, http.StatusInternalServerError, "Gagal membaca daftar profil", map[string]interface{}{"detail": err.Error()})
+			return
+		}
+		profilList = append(profilList, map[string]interface{}{"id": id, "nama": nama, "value": nama})
+	}
+
+	onuPayload := map[string]interface{}{
+		"available":     []int{},
+		"used":          []int{},
+		"used_olt_only": []int{},
+		"capacity":      0,
+		"checked_olt":   false,
+		"loading":       !skipONU,
+	}
+	if !skipONU {
+		onuAvailability, err := utils.GetONUAvailability(r.Context(), c.App.DB, user, customer.OLT, customer.SlotCard, customer.NoPort, idPsb)
+		if err != nil {
+			utils.Error(w, http.StatusInternalServerError, "Gagal mengambil opsi ONU ID", map[string]interface{}{"detail": err.Error()})
+			return
+		}
+		onuPayload = map[string]interface{}{
+			"available":     onuAvailability.Available,
+			"used":          onuAvailability.UsedInSystem,
+			"used_olt_only": onuAvailability.UsedInOLTOnly,
+			"capacity":      onuAvailability.Capacity,
+			"checked_olt":   onuAvailability.CheckedOLT,
+			"loading":       false,
+		}
+	}
+
+	utils.Success(w, "Opsi aktivasi work order", map[string]interface{}{
+		"customer": map[string]interface{}{
+			"id_psb":         customer.IDPsb,
+			"id_pelanggan":   customer.IDPelanggan,
+			"nama_pelanggan": customer.NamaPelanggan,
+			"nama_paket":     customer.NamaPaket,
+			"nama_olt":       customer.NamaOLT,
+			"slot_card":      customer.SlotCard,
+			"no_port":        customer.NoPort,
+		},
+		"mikrotikList": mikrotikList,
+		"profilList":   profilList,
+		"onu":          onuPayload,
+		"onuDeferred":  skipONU,
+	})
+}
+
+func (c *WorkOrderController) PushOLTPreview(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		utils.Error(w, http.StatusMethodNotAllowed, "Method tidak diizinkan", nil)
+		return
+	}
+	user := utils.CurrentUser(r)
+	if user == nil || user.ID <= 0 {
+		utils.Error(w, http.StatusUnauthorized, "Token login tidak valid", nil)
+		return
+	}
+	if err := utils.RequireAccessKey(r.Context(), c.App.DB, user, "action.work-order.push-olt"); err != nil {
+		utils.Error(w, http.StatusForbidden, "Anda tidak memiliki akses push OLT", nil)
+		return
+	}
+	idPsb := parseInt(r.URL.Query().Get("id_psb"), 0)
+	if idPsb <= 0 {
+		utils.Error(w, http.StatusBadRequest, "ID pelanggan tidak valid", nil)
+		return
+	}
+
+	customer, olt, err := c.fetchPushOLTContext(r, user, idPsb)
+	if err != nil {
+		utils.Error(w, http.StatusBadRequest, err.Error(), nil)
+		return
+	}
+	preview := utils.GetONTPushPreview(olt, customer)
+	if !preview.Success {
+		utils.Error(w, http.StatusBadRequest, preview.Message, nil)
+		return
+	}
+
+	utils.Success(w, "Preview command OLT berhasil dibuat", map[string]interface{}{
+		"customer": customer,
+		"olt": map[string]interface{}{
+			"id_olt":     olt.ID,
+			"nama_olt":   olt.Nama,
+			"merk_olt":   olt.Merk,
+			"type_olt":   olt.Type,
+			"transport":  preview.Transport,
+			"perusahaan": olt.Perusahaan,
+			"cabang":     olt.Cabang,
+		},
+		"preview": preview,
+	})
+}
+
+func (c *WorkOrderController) PushOLT(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		utils.Error(w, http.StatusMethodNotAllowed, "Method tidak diizinkan", nil)
+		return
+	}
+	user := utils.CurrentUser(r)
+	if user == nil || user.ID <= 0 {
+		utils.Error(w, http.StatusUnauthorized, "Token login tidak valid", nil)
+		return
+	}
+	if err := utils.RequireAccessKey(r.Context(), c.App.DB, user, "action.work-order.push-olt"); err != nil {
+		utils.Error(w, http.StatusForbidden, "Anda tidak memiliki akses push OLT", nil)
+		return
+	}
+
+	var payload workOrderPushOLTRequest
+	if err := utils.DecodeJSON(r, &payload); err != nil {
+		_ = r.ParseForm()
+		payload.IDPsb = parseInt(r.FormValue("id_psb"), 0)
+	}
+	idPsb := payload.IDPsb
+	if idPsb <= 0 {
+		utils.Error(w, http.StatusBadRequest, "ID pelanggan tidak valid", nil)
+		return
+	}
+
+	customer, olt, err := c.fetchPushOLTContext(r, user, idPsb)
+	if err != nil {
+		utils.Error(w, http.StatusBadRequest, err.Error(), nil)
+		return
+	}
+	result := utils.PushONTToOLT(r.Context(), olt, customer)
+	if !result.Success {
+		utils.Error(w, http.StatusBadRequest, result.Message, map[string]interface{}{
+			"output":   result.Output,
+			"commands": result.Commands,
+		})
+		return
+	}
+
+	utils.Success(w, result.Message, map[string]interface{}{
+		"output":   result.Output,
+		"commands": result.Commands,
+		"id_psb":   idPsb,
+	})
+}
+
+func (c *WorkOrderController) Activate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		utils.Error(w, http.StatusMethodNotAllowed, "Method tidak diizinkan", nil)
+		return
+	}
+	user := utils.CurrentUser(r)
+	if user == nil || user.ID <= 0 {
+		utils.Error(w, http.StatusUnauthorized, "Token login tidak valid", nil)
+		return
+	}
+	if err := utils.RequireAccessKey(r.Context(), c.App.DB, user, "action.work-order.activate"); err != nil {
+		utils.Error(w, http.StatusForbidden, "Anda tidak memiliki akses aktivasi IKR", nil)
+		return
+	}
+
+	var input workOrderActivationRequest
+	if err := utils.DecodeJSON(r, &input); err != nil {
+		utils.Error(w, http.StatusBadRequest, "Body JSON tidak valid", nil)
+		return
+	}
+	input.Mikrotik = strings.TrimSpace(input.Mikrotik)
+	input.Profil = strings.TrimSpace(input.Profil)
+	input.SNOnt = strings.ToUpper(strings.TrimSpace(input.SNOnt))
+	input.ONUId = strings.TrimSpace(input.ONUId)
+
+	if input.IDPsb <= 0 {
+		utils.Error(w, http.StatusUnprocessableEntity, "ID pelanggan tidak valid", nil)
+		return
+	}
+	if input.Mikrotik == "" || input.Profil == "" || input.SNOnt == "" || input.ONUId == "" {
+		utils.Error(w, http.StatusUnprocessableEntity, "Data teknis wajib dilengkapi", nil)
+		return
+	}
+
+	var customer struct {
+		IDPelanggan string
+		Cabang      string
+		PPPoE       string
+		OLT         string
+		SlotCard    string
+		NoPort      string
+	}
+	err := c.App.DB.QueryRowContext(r.Context(), `
+		SELECT
+			COALESCE(p.id_pelanggan, ''),
+			COALESCE(p.cabang, ''),
+			COALESCE(p.pppoe, ''),
+			COALESCE(p.olt, ''),
+			COALESCE(oc.slot_card, ''),
+			COALESCE(op.no_port, '')
+		FROM tb_pelanggan p
+		LEFT JOIN data_olt_card oc ON CONVERT(p.card_olt USING utf8mb4) COLLATE utf8mb4_unicode_ci = CONVERT(oc.id_card USING utf8mb4) COLLATE utf8mb4_unicode_ci
+		LEFT JOIN data_olt_port op ON CONVERT(p.port_olt USING utf8mb4) COLLATE utf8mb4_unicode_ci = CONVERT(op.id_port USING utf8mb4) COLLATE utf8mb4_unicode_ci
+		WHERE p.id_psb = ? AND p.na = '0'
+		LIMIT 1
+	`, input.IDPsb).Scan(&customer.IDPelanggan, &customer.Cabang, &customer.PPPoE, &customer.OLT, &customer.SlotCard, &customer.NoPort)
+	if err == sql.ErrNoRows {
+		utils.Error(w, http.StatusNotFound, "Data pelanggan tidak ditemukan", nil)
+		return
+	}
+	if err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal mengambil data pelanggan", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	if !utils.BranchAllowed(user, customer.Cabang) {
+		utils.Error(w, http.StatusForbidden, "Anda tidak memiliki akses ke cabang ini", nil)
+		return
+	}
+	if customer.SlotCard == "" || customer.NoPort == "" {
+		utils.Error(w, http.StatusUnprocessableEntity, "Data slot/card atau port pelanggan belum lengkap", nil)
+		return
+	}
+	if customer.PPPoE == "" && strings.TrimSpace(customer.IDPelanggan) != "" {
+		customer.PPPoE = strings.TrimSpace(customer.IDPelanggan) + "@superspace.id"
+	}
+	if customer.PPPoE == "" {
+		utils.Error(w, http.StatusUnprocessableEntity, "User PPPoE pelanggan belum tersedia", nil)
+		return
+	}
+
+	onuID := parseInt(input.ONUId, 0)
+	if onuID < 1 || onuID > 120 {
+		utils.Error(w, http.StatusUnprocessableEntity, "ONU ID harus antara 1 sampai 120", nil)
+		return
+	}
+
+	var mikrotikCount int
+	if err := c.App.DB.QueryRowContext(r.Context(), `
+		SELECT COUNT(*)
+		FROM tbl_mikrotik
+		WHERE na = '0' AND id_mikrotik = ? AND cabang = ?
+	`, input.Mikrotik, customer.Cabang).Scan(&mikrotikCount); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal memvalidasi Mikrotik", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	if mikrotikCount == 0 {
+		utils.Error(w, http.StatusUnprocessableEntity, "Mikrotik tidak valid untuk cabang ini", nil)
+		return
+	}
+
+	var profilValue string
+	if err := c.App.DB.QueryRowContext(r.Context(), `
+		SELECT nama_profil
+		FROM mikrotik_profil
+		WHERE na = '0' AND cabang = ? AND mikrotik = ? AND (id_profile = ? OR nama_profil = ?)
+		ORDER BY id_profile ASC
+		LIMIT 1
+	`, customer.Cabang, input.Mikrotik, input.Profil, input.Profil).Scan(&profilValue); err != nil {
+		if err == sql.ErrNoRows {
+			utils.Error(w, http.StatusUnprocessableEntity, "Profil tidak valid untuk Mikrotik yang dipilih", nil)
+			return
+		}
+		utils.Error(w, http.StatusInternalServerError, "Gagal memvalidasi profil", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	profilValue = strings.TrimSpace(profilValue)
+	if profilValue == "" {
+		utils.Error(w, http.StatusUnprocessableEntity, "Profil tidak valid untuk Mikrotik yang dipilih", nil)
+		return
+	}
+
+	secret := generateNumericSecret(8)
+	now := time.Now().Format("2006-01-02 15:04:05")
+
+	tx, err := c.App.DB.BeginTx(r.Context(), nil)
+	if err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal memulai transaksi aktivasi", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(r.Context(), `
+		UPDATE tb_pelanggan
+		SET mikrotik = ?, profil = ?, sn_onu = ?, onu_id = ?, secret = ?, jatuh_tempo = 7, tanggal_aktivasi = ?, status_berlangganan = '-2', status_psb = '1'
+		WHERE id_psb = ? AND na = '0'
+	`, input.Mikrotik, profilValue, input.SNOnt, onuID, secret, now, input.IDPsb); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal menyimpan data aktivasi", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+
+	pppoeUsername := strings.TrimSpace(customer.PPPoE)
+	if pppoeUsername == "" {
+		utils.Error(w, http.StatusUnprocessableEntity, "User PPPoE pelanggan belum tersedia", nil)
+		return
+	}
+
+	if err := utils.RadiusUpsertCleartextPassword(r.Context(), pppoeUsername, secret); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal membuat user radius", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	if err := utils.RadiusUpsertMikrotikGroup(r.Context(), pppoeUsername, profilValue); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal menyimpan profil radius", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+
+	if err := tx.Commit(); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal finalisasi aktivasi", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+
+	_ = utils.EnsureIKRTicket(r.Context(), c.App.DB, user, input.IDPsb, "proses")
+	utils.Success(w, "Data teknis aktivasi berhasil disimpan dan radius berhasil dibuat", map[string]interface{}{
+		"id_psb": input.IDPsb,
+	})
+}
+
+func (c *WorkOrderController) SubmitEviden(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		utils.Error(w, http.StatusMethodNotAllowed, "Method tidak diizinkan", nil)
+		return
+	}
+	user := utils.CurrentUser(r)
+	if user == nil || user.ID <= 0 {
+		utils.Error(w, http.StatusUnauthorized, "Token login tidak valid", nil)
+		return
+	}
+	if err := utils.RequireAccessKey(r.Context(), c.App.DB, user, "action.work-order.submit-eviden"); err != nil {
+		utils.Error(w, http.StatusForbidden, "Anda tidak memiliki akses submit eviden", nil)
+		return
+	}
+	if err := r.ParseMultipartForm(32 << 20); err != nil {
+		utils.Error(w, http.StatusBadRequest, "Body form tidak valid", nil)
+		return
+	}
+
+	idPsb := parseInt(r.FormValue("id_psb"), 0)
+	if idPsb <= 0 {
+		utils.Error(w, http.StatusBadRequest, "ID pelanggan tidak valid", nil)
+		return
+	}
+
+	customer, err := c.fetchIKRCustomer(r.Context(), idPsb)
+	if err == sql.ErrNoRows || customer == nil {
+		utils.Error(w, http.StatusNotFound, "Data pelanggan tidak ditemukan", nil)
+		return
+	}
+	if err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal mengambil data pelanggan", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	if !utils.BranchAllowed(user, customer.Cabang) {
+		utils.Error(w, http.StatusForbidden, "Anda tidak memiliki akses ke cabang ini", nil)
+		return
+	}
+	if strings.EqualFold(strings.TrimSpace(user.Level), "teknisi") && customer.TeknisiPenarikan != "" && customer.TeknisiPenarikan != fmt.Sprintf("%d", user.ID) {
+		utils.Error(w, http.StatusForbidden, "Anda tidak ditugaskan pada IKR ini", nil)
+		return
+	}
+
+	redamanPath, err := c.uploadIKREvidence(r, "eviden_redaman", "redaman", idPsb)
+	if err != nil {
+		utils.Error(w, http.StatusBadRequest, "Upload eviden gagal - Redaman: "+err.Error(), nil)
+		return
+	}
+	speedtestPath, err := c.uploadIKREvidence(r, "eviden_speedtest", "speedtest", idPsb)
+	if err != nil {
+		utils.Error(w, http.StatusBadRequest, "Upload eviden gagal - Speedtest: "+err.Error(), nil)
+		return
+	}
+	labelODPPath, err := c.uploadIKREvidence(r, "eviden_labelodp", "labelodp", idPsb)
+	if err != nil {
+		utils.Error(w, http.StatusBadRequest, "Upload eviden gagal - Label ODP: "+err.Error(), nil)
+		return
+	}
+
+	if _, err := c.App.DB.ExecContext(r.Context(), `
+		UPDATE tb_pelanggan
+		SET eviden_redaman = ?, eviden_speedtest = ?, eviden_labelodp = ?, status_psb = '-1'
+		WHERE id_psb = ? AND na = '0'
+		LIMIT 1
+	`, redamanPath, speedtestPath, labelODPPath, idPsb); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal menyimpan eviden", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+
+	_ = utils.EnsureIKRTicket(r.Context(), c.App.DB, user, idPsb, "proses")
+	utils.Success(w, "Eviden berhasil disimpan", map[string]interface{}{"id_psb": idPsb})
+}
+
+func (c *WorkOrderController) EvidenDetail(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		utils.Error(w, http.StatusMethodNotAllowed, "Method tidak diizinkan", nil)
+		return
+	}
+	user := utils.CurrentUser(r)
+	if user == nil || user.ID <= 0 {
+		utils.Error(w, http.StatusUnauthorized, "Token login tidak valid", nil)
+		return
+	}
+	if err := utils.RequireAccessKey(r.Context(), c.App.DB, user, "page.work-order"); err != nil {
+		utils.Error(w, http.StatusForbidden, err.Error(), nil)
+		return
+	}
+
+	idPsb := parseInt(r.URL.Query().Get("id_psb"), 0)
+	if idPsb <= 0 {
+		utils.Error(w, http.StatusBadRequest, "ID pelanggan tidak valid", nil)
+		return
+	}
+
+	customer, err := c.fetchIKRCustomer(r.Context(), idPsb)
+	if err == sql.ErrNoRows || customer == nil {
+		utils.Error(w, http.StatusNotFound, "Data pelanggan tidak ditemukan", nil)
+		return
+	}
+	if err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal mengambil data pelanggan", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	if !utils.BranchAllowed(user, customer.Cabang) {
+		utils.Error(w, http.StatusForbidden, "Anda tidak memiliki akses ke cabang ini", nil)
+		return
+	}
+	if err := utils.RequireAccessKey(r.Context(), c.App.DB, user, "action.work-order.submit-eviden"); err != nil {
+		if errApprove := utils.RequireAccessKey(r.Context(), c.App.DB, user, "action.work-order.approve-eviden"); errApprove != nil {
+			utils.Error(w, http.StatusForbidden, "Anda tidak memiliki akses melihat eviden", nil)
+			return
+		}
+	}
+
+	utils.Success(w, "Detail eviden IKR", map[string]interface{}{
+		"id_psb":           customer.IDPsb,
+		"id_pelanggan":     customer.IDPelanggan,
+		"nama_pelanggan":   customer.NamaPelanggan,
+		"eviden_redaman":   customer.EvidenRedaman,
+		"eviden_speedtest": customer.EvidenSpeedtest,
+		"eviden_labelodp":  customer.EvidenLabelODP,
+	})
+}
+
+func (c *WorkOrderController) ApproveEviden(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		utils.Error(w, http.StatusMethodNotAllowed, "Method tidak diizinkan", nil)
+		return
+	}
+	user := utils.CurrentUser(r)
+	if user == nil || user.ID <= 0 {
+		utils.Error(w, http.StatusUnauthorized, "Token login tidak valid", nil)
+		return
+	}
+	if err := utils.RequireAccessKey(r.Context(), c.App.DB, user, "action.work-order.approve-eviden"); err != nil {
+		utils.Error(w, http.StatusForbidden, "Anda tidak memiliki akses approve IKR", nil)
+		return
+	}
+
+	var input workOrderApproveEvidenRequest
+	if err := utils.DecodeJSON(r, &input); err != nil {
+		_ = r.ParseForm()
+		input.IDPsb = parseInt(r.FormValue("id_psb"), 0)
+	}
+	if input.IDPsb <= 0 {
+		utils.Error(w, http.StatusBadRequest, "ID pelanggan tidak valid", nil)
+		return
+	}
+
+	customer, err := c.fetchIKRCustomer(r.Context(), input.IDPsb)
+	if err == sql.ErrNoRows || customer == nil {
+		utils.Error(w, http.StatusNotFound, "Data pelanggan tidak ditemukan", nil)
+		return
+	}
+	if err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal mengambil data pelanggan", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	if !utils.BranchAllowed(user, customer.Cabang) {
+		utils.Error(w, http.StatusForbidden, "Anda tidak memiliki akses ke cabang ini", nil)
+		return
+	}
+	if !customer.HasCompleteEviden() {
+		utils.Error(w, http.StatusBadRequest, "Eviden belum lengkap", nil)
+		return
+	}
+
+	hargaPaket, err := c.fetchIKRPaketHarga(r.Context(), customer.Paket)
+	if err != nil {
+		utils.Error(w, http.StatusBadRequest, "Paket internet tidak valid atau tidak aktif", nil)
+		return
+	}
+	if customer.IDPelanggan == "" {
+		utils.Error(w, http.StatusBadRequest, "Data paket atau ID pelanggan belum lengkap untuk membuat tagihan", nil)
+		return
+	}
+
+	now := time.Now().In(c.App.Location)
+	activationTimestamp := now.Format("2006-01-02 15:04:05")
+	currentMonthKey := now.Format("012006")
+	nextMonthDate := time.Date(now.Year(), now.Month()+1, 1, now.Hour(), now.Minute(), now.Second(), 0, c.App.Location)
+	nextMonthKey := nextMonthDate.Format("012006")
+	endOfMonth := time.Date(now.Year(), now.Month()+1, 0, now.Hour(), now.Minute(), now.Second(), 0, c.App.Location)
+	remainingDays := int(endOfMonth.Sub(now).Hours()/24) + 1
+	if remainingDays < 1 {
+		remainingDays = 1
+	}
+	daysInMonth := endOfMonth.Day()
+	prorateAmount := float64(int(((hargaPaket / float64(maxInt(daysInMonth, 1))) * float64(remainingDays)) + 0.5))
+	nextMonthAmount := 0.0
+	if remainingDays > 15 {
+		nextMonthAmount = prorateAmount
+	}
+	currentDueDate := now.AddDate(0, 0, 7).Format("2006-01-02")
+	nextDueDate := time.Date(nextMonthDate.Year(), nextMonthDate.Month(), 7, 0, 0, 0, 0, c.App.Location).Format("2006-01-02")
+	userID := fmt.Sprintf("%d", user.ID)
+
+	tx, err := c.App.DB.BeginTx(r.Context(), nil)
+	if err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal memulai approve eviden", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(r.Context(), `
+		UPDATE tb_pelanggan
+		SET status_psb = '0', status_berlangganan = '0', tanggal_aktif = ?
+		WHERE id_psb = ? AND na = '0'
+		LIMIT 1
+	`, activationTimestamp, input.IDPsb); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal update status pelanggan", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+
+	currentPayload := financeTagihanPayload{
+		Perusahaan:     customer.Perusahaan,
+		Cabang:         customer.Cabang,
+		IDPelanggan:    customer.IDPelanggan,
+		BulanTahun:     currentMonthKey,
+		JmlBayar:       hargaPaket,
+		TotalBayar:     hargaPaket,
+		SisaBelumBayar: hargaPaket,
+		TglJatuhTempo:  currentDueDate,
+		UserID:         userID,
+		Descr:          "Tagihan pertama",
+		NA:             "0",
+		Omset:          hargaPaket,
+	}
+	nextPayload := financeTagihanPayload{
+		Perusahaan:     customer.Perusahaan,
+		Cabang:         customer.Cabang,
+		IDPelanggan:    customer.IDPelanggan,
+		BulanTahun:     nextMonthKey,
+		JmlBayar:       nextMonthAmount,
+		TotalBayar:     nextMonthAmount,
+		SisaBelumBayar: nextMonthAmount,
+		TglJatuhTempo:  nextDueDate,
+		UserID:         userID,
+		Descr:          map[bool]string{true: "Tagihan prorate bulan berjalan (draft bulan depan)", false: "Tagihan prorate bulan berjalan = 0 (draft bulan depan)"}[remainingDays > 15],
+		NA:             "-1",
+		Omset:          nextMonthAmount,
+	}
+
+	if err := c.syncRetailTagihanRow(r.Context(), tx, currentPayload); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal membuat tagihan otomatis setelah approve", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	if err := c.syncRetailTagihanRow(r.Context(), tx, nextPayload); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal membuat tagihan otomatis setelah approve", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+
+	if err := tx.Commit(); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal finalisasi approve eviden", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+
+	_ = utils.EnsureIKRTicket(r.Context(), c.App.DB, user, input.IDPsb, "selesai")
+	utils.Success(w, "IKR berhasil di-approve dan tagihan otomatis dibuat", map[string]interface{}{"id_psb": input.IDPsb})
+}
+
+func (c *WorkOrderController) RejectEviden(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		utils.Error(w, http.StatusMethodNotAllowed, "Method tidak diizinkan", nil)
+		return
+	}
+	user := utils.CurrentUser(r)
+	if user == nil || user.ID <= 0 {
+		utils.Error(w, http.StatusUnauthorized, "Token login tidak valid", nil)
+		return
+	}
+	if err := utils.RequireAccessKey(r.Context(), c.App.DB, user, "action.work-order.approve-eviden"); err != nil {
+		utils.Error(w, http.StatusForbidden, "Anda tidak memiliki akses tolak eviden IKR", nil)
+		return
+	}
+
+	var input workOrderApproveEvidenRequest
+	if err := utils.DecodeJSON(r, &input); err != nil {
+		_ = r.ParseForm()
+		input.IDPsb = parseInt(r.FormValue("id_psb"), 0)
+	}
+	if input.IDPsb <= 0 {
+		utils.Error(w, http.StatusBadRequest, "ID pelanggan tidak valid", nil)
+		return
+	}
+
+	customer, err := c.fetchIKRCustomer(r.Context(), input.IDPsb)
+	if err == sql.ErrNoRows || customer == nil {
+		utils.Error(w, http.StatusNotFound, "Data pelanggan tidak ditemukan", nil)
+		return
+	}
+	if err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal mengambil data pelanggan", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	if !utils.BranchAllowed(user, customer.Cabang) {
+		utils.Error(w, http.StatusForbidden, "Anda tidak memiliki akses ke cabang ini", nil)
+		return
+	}
+
+	if _, err := c.App.DB.ExecContext(r.Context(), `
+		UPDATE tb_pelanggan
+		SET status_psb = '1',
+			eviden_redaman = '',
+			eviden_speedtest = '',
+			eviden_labelodp = ''
+		WHERE id_psb = ? AND na = '0'
+		LIMIT 1
+	`, input.IDPsb); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal menolak eviden IKR", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+
+	_ = utils.EnsureIKRTicket(r.Context(), c.App.DB, user, input.IDPsb, "proses")
+	utils.Success(w, "Eviden IKR berhasil ditolak dan dikembalikan ke tahap upload", map[string]interface{}{"id_psb": input.IDPsb})
+}
+
+func (c *WorkOrderController) fetchCabangOptions(r *http.Request, user *models.User) ([]map[string]interface{}, error) {
+	scope := normalizeScope(utils.CurrentScope(r.Context(), c.App.DB, user, "work_order"))
+	return NewSalesOrderController(c.App).fetchCabangOptions(r, user, scope)
+}
+
+func (c *WorkOrderController) fetchMarketingOptions(r *http.Request, user *models.User) ([]map[string]interface{}, error) {
+	return NewSalesOrderController(c.App).fetchMarketingOptions(r, user)
+}
+
+func (c *WorkOrderController) fetchPushOLTContext(r *http.Request, user *models.User, idPsb int) (map[string]string, *utils.OLTDevice, error) {
+	helper := NewTiketBaruController(c.App)
+	mapped, err := helper.queryRowsAsMaps(r.Context(), `
+		SELECT
+			COALESCE(p.id_psb, '') AS id_psb,
+			COALESCE(p.id_pelanggan, '') AS id_pelanggan,
+			COALESCE(p.perusahaan, '') AS perusahaan,
+			COALESCE(p.cabang, '') AS cabang,
+			COALESCE(p.nama_pelanggan, '') AS nama_pelanggan,
+			COALESCE(p.pppoe, '') AS pppoe,
+			COALESCE(p.secret, '') AS secret,
+			COALESCE(p.vlan_hsi, '') AS vlan_hsi,
+			COALESCE(p.profil, '') AS profil,
+			COALESCE(p.onu_id, '') AS onu_id,
+			COALESCE(p.sn_onu, '') AS sn_onu,
+			COALESCE(p.olt, '') AS olt,
+			COALESCE(p.marketing, '') AS marketing,
+			COALESCE(pk.nama_paket, '') AS nama_paket,
+			COALESCE(od.nomor_odp, '') AS nomor_odp,
+			COALESCE(oc.slot_card, '') AS slot_card,
+			COALESCE(op.no_port, '') AS no_port
+		FROM tb_pelanggan p
+		LEFT JOIN tb_paket pk ON CONVERT(p.paket USING utf8mb4) COLLATE utf8mb4_unicode_ci = CONVERT(pk.id_paket USING utf8mb4) COLLATE utf8mb4_unicode_ci
+		LEFT JOIN v_odp od ON CONVERT(p.odp USING utf8mb4) COLLATE utf8mb4_unicode_ci = CONVERT(od.id_odp USING utf8mb4) COLLATE utf8mb4_unicode_ci
+		LEFT JOIN data_olt_card oc ON CONVERT(p.card_olt USING utf8mb4) COLLATE utf8mb4_unicode_ci = CONVERT(oc.id_card USING utf8mb4) COLLATE utf8mb4_unicode_ci
+		LEFT JOIN data_olt_port op ON CONVERT(p.port_olt USING utf8mb4) COLLATE utf8mb4_unicode_ci = CONVERT(op.id_port USING utf8mb4) COLLATE utf8mb4_unicode_ci
+		WHERE p.id_psb = ? AND p.na = '0'
+		LIMIT 1
+	`, idPsb)
+	if err != nil || len(mapped) == 0 {
+		if err != nil {
+			return nil, nil, err
+		}
+		return nil, nil, fmt.Errorf("data pelanggan tidak ditemukan")
+	}
+
+	row := mapped[0]
+	if !utils.BranchAllowed(user, asString(row["cabang"])) {
+		return nil, nil, fmt.Errorf("Anda tidak memiliki akses ke cabang ini")
+	}
+	scope := utils.CurrentScope(r.Context(), c.App.DB, user, "pelanggan")
+	if scope == "own_marketing" && strings.TrimSpace(asString(row["marketing"])) != fmt.Sprintf("%d", user.ID) {
+		return nil, nil, fmt.Errorf("Anda tidak memiliki akses ke pelanggan ini")
+	}
+
+	oltID := strings.TrimSpace(asString(row["olt"]))
+	olt, err := utils.GetOLTDeviceByID(r.Context(), c.App.DB, user, oltID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !utils.BranchAllowed(user, olt.Cabang) {
+		return nil, nil, fmt.Errorf("Anda tidak memiliki akses ke cabang ini")
+	}
+
+	customer := map[string]string{}
+	for key, value := range row {
+		customer[key] = strings.TrimSpace(asString(value))
+	}
+	return customer, olt, nil
+}
+
+type ikrCustomerRecord struct {
+	IDPsb            int
+	IDPelanggan      string
+	NamaPelanggan    string
+	Cabang           string
+	Perusahaan       string
+	Paket            string
+	NoTelp           string
+	PPPoE            string
+	TeknisiPenarikan string
+	EvidenRedaman    string
+	EvidenSpeedtest  string
+	EvidenLabelODP   string
+}
+
+func (r *ikrCustomerRecord) HasCompleteEviden() bool {
+	return r != nil &&
+		strings.TrimSpace(r.EvidenRedaman) != "" &&
+		strings.TrimSpace(r.EvidenSpeedtest) != "" &&
+		strings.TrimSpace(r.EvidenLabelODP) != ""
+}
+
+func (c *WorkOrderController) fetchIKRCustomer(ctx context.Context, idPsb int) (*ikrCustomerRecord, error) {
+	row := &ikrCustomerRecord{}
+	err := c.App.DB.QueryRowContext(ctx, `
+		SELECT
+			id_psb,
+			COALESCE(id_pelanggan, ''),
+			COALESCE(nama_pelanggan, ''),
+			COALESCE(cabang, ''),
+			COALESCE(perusahaan, ''),
+			COALESCE(paket, ''),
+			COALESCE(no_telp, ''),
+			COALESCE(pppoe, ''),
+			COALESCE(teknisi_penarikan, ''),
+			COALESCE(eviden_redaman, ''),
+			COALESCE(eviden_speedtest, ''),
+			COALESCE(eviden_labelodp, '')
+		FROM tb_pelanggan
+		WHERE id_psb = ? AND COALESCE(na, '0') = '0'
+		LIMIT 1
+	`, idPsb).Scan(
+		&row.IDPsb,
+		&row.IDPelanggan,
+		&row.NamaPelanggan,
+		&row.Cabang,
+		&row.Perusahaan,
+		&row.Paket,
+		&row.NoTelp,
+		&row.PPPoE,
+		&row.TeknisiPenarikan,
+		&row.EvidenRedaman,
+		&row.EvidenSpeedtest,
+		&row.EvidenLabelODP,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return row, nil
+}
+
+func (c *WorkOrderController) uploadIKREvidence(r *http.Request, fieldName, fileType string, idPsb int) (string, error) {
+	file, header, err := r.FormFile(fieldName)
+	if err != nil {
+		return "", fmt.Errorf("file wajib diisi")
+	}
+	defer file.Close()
+
+	result, err := utils.UploadToRemoteStorage(utils.RemoteUploadConfig{
+		Category: "eviden",
+		Endpoint: c.App.Config.UploadEvidEndpoint,
+		BaseURL:  c.App.Config.UploadEvidBaseURL,
+		Token:    c.App.Config.UploadEvidToken,
+	}, file, header, "psb", fmt.Sprintf("%d", idPsb), fileType)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(result.Path), nil
+}
+
+func (c *WorkOrderController) fetchIKRPaketHarga(ctx context.Context, paketID string) (float64, error) {
+	var harga float64
+	err := c.App.DB.QueryRowContext(ctx, `
+		SELECT COALESCE(harga, 0)
+		FROM tb_paket
+		WHERE id_paket = ? AND COALESCE(na, '0') = '0'
+		LIMIT 1
+	`, strings.TrimSpace(paketID)).Scan(&harga)
+	if err != nil {
+		return 0, err
+	}
+	return harga, nil
+}
+
+type financeTagihanPayload struct {
+	Perusahaan     string
+	Cabang         string
+	IDPelanggan    string
+	BulanTahun     string
+	JmlBayar       float64
+	TotalBayar     float64
+	SisaBelumBayar float64
+	TglJatuhTempo  string
+	UserID         string
+	Descr          string
+	NA             string
+	Omset          float64
+}
+
+func (c *WorkOrderController) syncRetailTagihanRow(ctx context.Context, tx *sql.Tx, payload financeTagihanPayload) error {
+	var existing struct {
+		IDTagihan   int
+		Terbayar    float64
+		StatusBayar int
+	}
+	err := tx.QueryRowContext(ctx, `
+		SELECT id_tagihan, COALESCE(terbayar,0) AS terbayar, COALESCE(status_bayar,0) AS status_bayar
+		FROM tb_tagihan
+		WHERE id_pelanggan = ? AND bulan_tahun = ?
+		LIMIT 1
+	`, payload.IDPelanggan, payload.BulanTahun).Scan(&existing.IDTagihan, &existing.Terbayar, &existing.StatusBayar)
+	if err != nil && err != sql.ErrNoRows {
+		return err
+	}
+	if err == nil {
+		if existing.Terbayar > 0 || existing.StatusBayar == 1 {
+			return nil
+		}
+		_, err = tx.ExecContext(ctx, `
+			UPDATE tb_tagihan
+			SET perusahaan = ?, cabang = ?, jml_bayar = ?, diskon_tambahan = 0, biaya_tambahan1 = 0, biaya_tambahan2 = 0,
+				total_bayar = ?, terbayar = 0, sisa_belumbayar = ?, tgl_jatuhtempo = ?, status_bayar = 0, tgl_bayar = NULL,
+				metode_bayar = NULL, no_invoice = NULL, blokir_status = '0', terkirim = 'belum', waktu_bayar = NULL,
+				user_id = ?, descr = ?, na = ?, omset = ?
+			WHERE id_tagihan = ?
+		`, payload.Perusahaan, payload.Cabang, payload.JmlBayar, payload.TotalBayar, payload.SisaBelumBayar, payload.TglJatuhTempo, payload.UserID, payload.Descr, payload.NA, payload.Omset, existing.IDTagihan)
+		return err
+	}
+
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO tb_tagihan (
+			perusahaan, cabang, id_pelanggan, bulan_tahun, jml_bayar, diskon_tambahan, biaya_tambahan1, biaya_tambahan2,
+			total_bayar, terbayar, sisa_belumbayar, tgl_jatuhtempo, status_bayar, tgl_bayar, metode_bayar, no_invoice,
+			blokir_status, terkirim, waktu_bayar, user_id, descr, na, omset
+		) VALUES (
+			?, ?, ?, ?, ?, 0, 0, 0, ?, 0, ?, ?, 0, NULL, NULL, NULL, '0', 'belum', NULL, ?, ?, ?, ?
+		)
+	`, payload.Perusahaan, payload.Cabang, payload.IDPelanggan, payload.BulanTahun, payload.JmlBayar, payload.TotalBayar, payload.SisaBelumBayar, payload.TglJatuhTempo, payload.UserID, payload.Descr, payload.NA, payload.Omset)
+	return err
+}

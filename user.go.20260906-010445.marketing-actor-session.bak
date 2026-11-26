@@ -1,0 +1,25 @@
+package models
+
+import "time"
+
+type User struct {
+	ID         int       `json:"id_user"`
+	Username   string    `json:"username"`
+	NamaUser   string    `json:"nama_user"`
+	Level      string    `json:"level"`
+	Perusahaan string    `json:"perusahaan"`
+	HakAkses   string    `json:"-"`
+	NA         string    `json:"-"`
+	CreatedAt  time.Time `json:"-"`
+}
+
+type TokenRecord struct {
+	IDToken    int64
+	UserID     int
+	TokenHash  string
+	TokenPrefix string
+	AppName    string
+	DeviceID   string
+	ExpiresAt  time.Time
+	RevokedAt  *time.Time
+}

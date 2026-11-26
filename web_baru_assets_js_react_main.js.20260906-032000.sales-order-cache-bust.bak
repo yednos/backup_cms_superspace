@@ -1,0 +1,674 @@
+import { MENU_SECTIONS, MENU_STORAGE_KEY } from './menu-config.js?v=20260906-soho-list';
+import { iconSvg } from './icons.js?v=20260418-1236';
+import { installWebBaruApiBridge, ensureWebBaruAuth } from './api-client.js?v=20260906-soho-list';
+import { StaticPage } from './pages/static-page.js?v=20260418-1236';
+
+const ReactLib = window.React;
+const ReactDOMLib = window.ReactDOM;
+const h = ReactLib.createElement;
+
+installWebBaruApiBridge();
+
+function lazyNamedPage(loader, exportName) {
+  return ReactLib.lazy(() => loader().then((mod) => ({ default: mod[exportName] })));
+}
+
+function pageLoader(component, props = {}) {
+  return h(ReactLib.Suspense, {
+    fallback: h('div', { className: 'loading-state', style: { minHeight: '180px' } }, [
+      h('div', { className: 'loading-spinner', key: 'spin' }),
+      h('div', { className: 'loading-copy', key: 'copy' }, [
+        h('strong', { key: 'title' }, 'Loading'),
+        h('span', { key: 'sub' }, 'Menyiapkan halaman.')
+      ])
+    ])
+  }, h(component, props));
+}
+
+const DashboardPage = lazyNamedPage(() => import('./pages/dashboard-page.js?v=20260905-wo-to-tiket'), 'DashboardPage');
+const SalesOrderPage = lazyNamedPage(() => import('./pages/sales-order-page.js?v=20260906-marketing-actor'), 'SalesOrderPage');
+const SalesOrderRejectPage = lazyNamedPage(() => import('./pages/sales-order-reject-page.js?v=20260905-wo-to-tiket'), 'SalesOrderRejectPage');
+const WorkOrderBaruPage = lazyNamedPage(() => import('./pages/work-order-baru-page.js?v=20260905-wo-to-tiket'), 'WorkOrderBaruPage');
+const WorkOrderProsesPage = lazyNamedPage(() => import('./pages/work-order-proses-page.js?v=20260905-wo-to-tiket'), 'WorkOrderProsesPage');
+const WorkOrderSelesaiPage = lazyNamedPage(() => import('./pages/work-order-selesai-page.js?v=20260905-wo-to-tiket'), 'WorkOrderSelesaiPage');
+const StatusOntPage = lazyNamedPage(() => import('./pages/status-ont-page.js?v=20260707-redaman-batch2'), 'StatusOntPage');
+const PPPoEAktifPage = lazyNamedPage(() => import('./pages/pppoe-aktif-page.js?v=20260424-0217'), 'PPPoEAktifPage');
+const StatusPelangganPage = lazyNamedPage(() => import('./pages/status-pelanggan-page.js?v=20260424-0216'), 'StatusPelangganPage');
+const PelangganAktifPage = lazyNamedPage(() => import('./pages/pelanggan-aktif-page.js?v=20260425-0011'), 'PelangganAktifPage');
+const PelangganCorporatePage = lazyNamedPage(() => import('./pages/pelanggan-corporate-page.js?v=20260906-dedicated-label'), 'PelangganCorporatePage');
+const PelangganSohoPage = lazyNamedPage(() => import('./pages/pelanggan-soho-page.js?v=20260906-soho-list'), 'PelangganSohoPage');
+const PotensiDismantlePage = lazyNamedPage(() => import('./pages/potensi-dismantle-page.js?v=20260423-0078'), 'PotensiDismantlePage');
+const RetailTagihanPage = lazyNamedPage(() => import('./pages/retail-tagihan-page.js?v=20260617-print-paid-date'), 'RetailTagihanPage');
+const CorporateTagihanPage = lazyNamedPage(() => import('./pages/corporate-tagihan-page.js?v=20260617-print-paid-date'), 'CorporateTagihanPage');
+const FinanceTransaksiPage = lazyNamedPage(() => import('./pages/finance-transaksi-page.js?v=20260505-cabang-saldo-fix3'), 'FinanceTransaksiPage');
+const FinanceLabaRugiPage = lazyNamedPage(() => import('./pages/finance-laba-rugi-page.js?v=20260503-1248'), 'FinanceLabaRugiPage');
+const FinanceArusKasPage = lazyNamedPage(() => import('./pages/finance-arus-kas-page.js?v=20260503-aruskas28'), 'FinanceArusKasPage');
+const FinancePerubahanEkuitasPage = lazyNamedPage(() => import('./pages/finance-perubahan-ekuitas-page.js?v=20260503-1405'), 'FinancePerubahanEkuitasPage');
+const FinanceOverviewPage = lazyNamedPage(() => import('./pages/finance-overview-page.js?v=20260503-poskeu17'), 'FinanceOverviewPage');
+const DaftarAkunPage = lazyNamedPage(() => import('./pages/daftar-akun-page.js?v=20260423-0078'), 'DaftarAkunPage');
+const MarketingPerformancePage = lazyNamedPage(() => import('./pages/marketing-performance-page.js?v=20260422-1426'), 'MarketingPerformancePage');
+const MarketingGroupPerformancePage = lazyNamedPage(() => import('./pages/marketing-group-performance-page.js?v=20260422-1426'), 'MarketingGroupPerformancePage');
+const TeknisiProductivityPage = lazyNamedPage(() => import('./pages/teknisi-productivity-page.js?v=20260905-wo-to-tiket'), 'TeknisiProductivityPage');
+const SalesFunnelPage = lazyNamedPage(() => import('./pages/sales-funnel-page.js?v=20260905-wo-to-tiket'), 'SalesFunnelPage');
+const ChurnDismantlePage = lazyNamedPage(() => import('./pages/churn-dismantle-page.js?v=20260422-1818'), 'ChurnDismantlePage');
+const CustomerGrowthPage = lazyNamedPage(() => import('./pages/customer-growth-page.js?v=20260422-1829'), 'CustomerGrowthPage');
+const PackageCompositionPage = lazyNamedPage(() => import('./pages/package-composition-page.js?v=20260423-0036'), 'PackageCompositionPage');
+const OdpOccupancyPage = lazyNamedPage(() => import('./pages/odp-occupancy-page.js?v=20260423-0037'), 'OdpOccupancyPage');
+const PiutangPelangganPage = lazyNamedPage(() => import('./pages/piutang-pelanggan-page.js?v=20260423-0035'), 'PiutangPelangganPage');
+const CustomPesanPage = lazyNamedPage(() => import('./pages/custom-pesan-page.js?v=20260423-0078'), 'CustomPesanPage');
+const PaketPage = lazyNamedPage(() => import('./pages/paket-page.js?v=20260423-0078'), 'PaketPage');
+const AddOnPage = lazyNamedPage(() => import('./pages/add-on-page.js?v=20260423-0078'), 'AddOnPage');
+const ProfilMikrotikPage = lazyNamedPage(() => import('./pages/profil-mikrotik-page.js?v=20260423-0078'), 'ProfilMikrotikPage');
+const MikrotikPage = lazyNamedPage(() => import('./pages/mikrotik-page.js?v=20260423-0078'), 'MikrotikPage');
+const OltPage = lazyNamedPage(() => import('./pages/olt-page.js?v=20260423-0078'), 'OltPage');
+const CardOltPage = lazyNamedPage(() => import('./pages/card-olt-page.js?v=20260620-card-olt-form1'), 'CardOltPage');
+const PortOltPage = lazyNamedPage(() => import('./pages/port-olt-page.js?v=20260620-port-olt-form2'), 'PortOltPage');
+const OdcPage = lazyNamedPage(() => import('./pages/odc-page.js?v=20260423-0078'), 'OdcPage');
+const SplitterOdcPage = lazyNamedPage(() => import('./pages/splitter-odc-page.js?v=20260423-0083'), 'SplitterOdcPage');
+const OdpPage = lazyNamedPage(() => import('./pages/odp-page.js?v=20260613-odp-status-required1'), 'OdpPage');
+const UsersPage = lazyNamedPage(() => import('./pages/users-page.js?v=20260423-0084'), 'UsersPage');
+const MarketingGroupPage = lazyNamedPage(() => import('./pages/marketing-group-page.js?v=20260423-0085'), 'MarketingGroupPage');
+const KpiTargetPage = lazyNamedPage(() => import('./pages/kpi-target-page.js?v=20260423-0086'), 'KpiTargetPage');
+const UserLevelPage = lazyNamedPage(() => import('./pages/user-level-page.js?v=20260423-0087'), 'UserLevelPage');
+const AksesMenuPage = lazyNamedPage(() => import('./pages/akses-menu-page.js?v=20260423-0092'), 'AksesMenuPage');
+const ScopeMapPage = lazyNamedPage(() => import('./pages/scope-map-page.js?v=20260424-0256'), 'ScopeMapPage');
+const PaymentGatePage = lazyNamedPage(() => import('./pages/payment-gate-page.js?v=20260423-0101'), 'PaymentGatePage');
+
+function iconNode(name) {
+  return h('span', {
+    dangerouslySetInnerHTML: { __html: iconSvg(name) }
+  });
+}
+
+function normalizePageTitle(title) {
+  return String(title || '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function flattenMenuItems(menuSections) {
+  return (Array.isArray(menuSections) ? menuSections : []).flatMap((section) => section.items.flatMap((item) => Array.isArray(item.children) ? item.children : [item]));
+}
+
+function resolveUserCapabilities() {
+  const sessionCaps = Array.isArray(window.APP_SESSION?.capabilities) ? window.APP_SESSION.capabilities : [];
+  const userCaps = Array.isArray(window.APP_SESSION?.user?.capabilities) ? window.APP_SESSION.user.capabilities : [];
+  return new Set([...sessionCaps, ...userCaps].map((item) => String(item || '').trim()).filter(Boolean));
+}
+
+function filterMenuByAccess(menuSections, capabilitiesSet) {
+  if (!(capabilitiesSet instanceof Set) || capabilitiesSet.size === 0) return menuSections;
+  const hasPageAccess = (page) => {
+    const normalized = String(page || '').trim();
+    if (!normalized) return true;
+    if (capabilitiesSet.has(`page.${normalized}`)) return true;
+    if (normalized === 'dashboard' && capabilitiesSet.has('page.dashboard-monitoring')) return true;
+    return false;
+  };
+  return (Array.isArray(menuSections) ? menuSections : [])
+    .map((section) => {
+      const nextItems = (Array.isArray(section.items) ? section.items : [])
+        .map((item) => {
+          if (Array.isArray(item.children) && item.children.length > 0) {
+            const children = item.children.filter((child) => {
+              const page = String(child?.page || '').trim();
+              return hasPageAccess(page);
+            });
+            if (children.length === 0) return null;
+            return { ...item, children };
+          }
+          const page = String(item?.page || '').trim();
+          if (!page) return item;
+          return hasPageAccess(page) ? item : null;
+        })
+        .filter(Boolean);
+      if (nextItems.length === 0) return null;
+      return { ...section, items: nextItems };
+    })
+    .filter(Boolean);
+}
+
+function normalizeUserLevel(level) {
+  const raw = String(level || '').trim();
+  if (!raw) return '-';
+  return raw.replace(/_/g, ' ').replace(/\b\w/g, (char) => char.toUpperCase());
+}
+
+function getUserInitials(user = {}) {
+  const base = String(user.nama_user || user.nama || user.name || user.username || '').trim();
+  if (!base) return 'WB';
+  const parts = base.split(/\s+/).filter(Boolean);
+  const first = String(parts[0] || '').charAt(0).toUpperCase();
+  const second = String(parts[1] || '').charAt(0).toUpperCase();
+  return `${first}${second}`.trim() || first || 'WB';
+}
+
+function Sidebar({ activePage, onSelect, menuBadges, mobileOpen, onClose, currentUser, menuSections = [] }) {
+  const [openGroups, setOpenGroups] = ReactLib.useState({});
+  const userName = String(currentUser?.nama_user || currentUser?.nama || currentUser?.name || currentUser?.username || 'Web Baru').trim() || 'Web Baru';
+  const userLevel = normalizeUserLevel(currentUser?.level || currentUser?.role || '');
+  const userInitials = getUserInitials(currentUser);
+
+  ReactLib.useEffect(() => {
+    const activeKey = String(activePage?.page || '');
+    if (!activeKey) return;
+    setOpenGroups((current) => {
+      const next = { ...current };
+      menuSections.forEach((section) => {
+        section.items.forEach((item) => {
+          if (!Array.isArray(item.children)) return;
+          if (item.children.some((child) => String(child.page || '') === activeKey)) {
+            next[item.key || item.title] = true;
+          }
+        });
+      });
+      return next;
+    });
+  }, [activePage?.page, menuSections]);
+
+  return h(ReactLib.Fragment, null, [
+    h('div', {
+      className: mobileOpen ? 'sidebar-mobile-backdrop open' : 'sidebar-mobile-backdrop',
+      onClick: onClose,
+      key: 'backdrop'
+    }),
+    h('aside', { className: mobileOpen ? 'sidebar mobile-open' : 'sidebar', key: 'sidebar' }, [
+    h('div', { className: 'brand', key: 'brand' }, [
+      h('div', { className: 'brand-wrap', key: 'wrap' }, [
+        /*h('div', { className: 'logo', key: 'logo' }, 'S'),*/
+        h('div', { className: 'logo', key: 'logo' },
+          h('img', {
+            src: 'assets/img/logo.png',
+            alt: 'Logo',
+            style: { height: '35px' }
+          })
+        ),
+        h('div', { key: 'copy' }, [
+          h('strong', { key: 'title' }, 'SUPERSPACE'),
+          h('span', { key: 'sub' }, 'React Shell')
+        ])
+      ])
+    ]),
+    h('nav', { className: 'nav', key: 'nav' }, menuSections.flatMap((section, sectionIndex) => {
+      const nodes = [];
+      if (section.title) {
+        nodes.push(h('div', { className: 'nav-section', key: `section-${sectionIndex}` }, section.title));
+      }
+      section.items.forEach((item) => {
+        if (Array.isArray(item.children) && item.children.length) {
+          const groupKey = item.key || item.title;
+          const hasActiveChild = item.children.some((child) => String(child.page || '') === String(activePage?.page || ''));
+          const isOpen = !!openGroups[groupKey] || hasActiveChild;
+          nodes.push(h('div', { className: isOpen ? 'dropdown active' : 'dropdown', key: groupKey }, [
+            h('button', {
+              type: 'button',
+              className: 'nav-item dropdown-toggle',
+              onClick: () => setOpenGroups((current) => ({ ...current, [groupKey]: !isOpen })),
+              key: 'toggle'
+            }, [
+              iconNode(item.icon),
+              h('span', { className: 'nav-item-copy', key: 'copy' }, [
+                h('span', { key: 'label' }, item.title),
+                h('span', { className: 'arrow', key: 'arrow' }, '▼')
+              ])
+            ]),
+            h('div', { className: 'dropdown-menu', key: 'menu' }, item.children.map((child) => {
+              const badgeValue = Number(menuBadges?.[child.page] || 0);
+              const isActive = String(child.page || '') === String(activePage?.page || '');
+              return h('button', {
+                type: 'button',
+                className: isActive ? 'nav-item active' : 'nav-item',
+                onClick: () => {
+                  onSelect(child);
+                  if (typeof onClose === 'function') onClose();
+                },
+                key: child.page || child.title
+              }, [
+                h('span', { className: 'nav-item-copy', key: 'copy' }, [
+                  h('span', { key: 'label' }, child.title),
+                  badgeValue > 0 ? h('span', { className: 'nav-badge', key: 'badge' }, String(badgeValue)) : null
+                ])
+              ]);
+            }))
+          ]));
+          return;
+        }
+        const badgeValue = Number(menuBadges?.[item.page] || 0);
+        const isActive = String(item.page || '') === String(activePage?.page || '');
+        nodes.push(h('button', {
+          type: 'button',
+          className: isActive ? 'nav-item active' : 'nav-item',
+          onClick: () => {
+            onSelect(item);
+            if (typeof onClose === 'function') onClose();
+          },
+          key: item.page || item.title
+        }, [
+          iconNode(item.icon),
+          h('span', { className: 'nav-item-copy', key: 'copy' }, [
+            h('span', { key: 'label' }, item.title),
+            badgeValue > 0 ? h('span', { className: 'nav-badge', key: 'badge' }, String(badgeValue)) : null
+          ])
+        ]));
+      });
+      return nodes;
+    })),
+    h('div', { className: 'sidebar-footer', key: 'footer' }, [
+      h('div', { className: 'user-card', key: 'card' }, [
+        h('div', { className: 'user-avatar', key: 'avatar' }, userInitials),
+        h('div', { className: 'user-info', key: 'info' }, [
+          h('strong', { key: 'name' }, userName),
+          h('span', { key: 'desc' }, userLevel)
+        ])
+      ])
+    ])
+  ])]);
+}
+
+function Topbar({ activePage, onLogout, onOpenMenu }) {
+  return h('header', { className: 'topbar' }, [
+    h('div', { className: 'topbar-left', key: 'left' }, [
+      h('button', { className: 'mobile-menu-btn', type: 'button', onClick: onOpenMenu, key: 'menu' }, [
+        h('span', { key: 'line1' }),
+        h('span', { key: 'line2' }),
+        h('span', { key: 'line3' })
+      ]),
+      h('div', { className: 'topbar-title', key: 'title' }, activePage.title),
+      h('div', { className: 'topbar-sub', key: 'sub' }, activePage.sub)
+    ]),
+    h('div', { className: 'topbar-right', key: 'right' }, [
+      h('span', { className: 'pill', key: 'mode' }, 'React App'),
+      h('button', { className: 'pill logout-button', type: 'button', onClick: onLogout, key: 'logout' }, 'Logout')
+    ])
+  ]);
+}
+
+function LegacyToastHost() {
+  const [toast, setToast] = ReactLib.useState({ show: false, message: '', tone: 'success' });
+
+  ReactLib.useEffect(() => {
+    window.webBaruToast = (message, tone = 'success') => {
+      setToast({ show: true, message: String(message || ''), tone: tone === 'error' ? 'error' : 'success' });
+    };
+    return () => {
+      try { delete window.webBaruToast; } catch (error) {}
+    };
+  }, []);
+
+  ReactLib.useEffect(() => {
+    if (!toast.show) return undefined;
+    const timer = window.setTimeout(() => {
+      setToast((current) => ({ ...current, show: false }));
+    }, 2600);
+    return () => window.clearTimeout(timer);
+  }, [toast.show]);
+
+  if (!toast.show) return null;
+  return h('div', {
+    className: `toast show ${toast.tone === 'error' ? 'error' : 'success'}`
+  }, toast.message);
+}
+
+function LegacyConfirmHost() {
+  const [confirmState, setConfirmState] = ReactLib.useState({
+    open: false,
+    title: 'Hapus Data?',
+    message: 'Tindakan ini tidak dapat dibatalkan.',
+    okLabel: 'Ya, Hapus',
+    resolver: null
+  });
+
+  ReactLib.useEffect(() => {
+    window.webBaruConfirm = (title, message, okLabel = 'Ya, Hapus') => new Promise((resolve) => {
+      setConfirmState({
+        open: true,
+        title: String(title || 'Konfirmasi'),
+        message: String(message || ''),
+        okLabel: String(okLabel || 'Ya'),
+        resolver: resolve
+      });
+    });
+    return () => {
+      try { delete window.webBaruConfirm; } catch (error) {}
+    };
+  }, []);
+
+  const closeConfirm = ReactLib.useCallback((result) => {
+    setConfirmState((current) => {
+      if (typeof current.resolver === 'function') current.resolver(!!result);
+      return {
+        open: false,
+        title: 'Hapus Data?',
+        message: 'Tindakan ini tidak dapat dibatalkan.',
+        okLabel: 'Ya, Hapus',
+        resolver: null
+      };
+    });
+  }, []);
+
+  if (!confirmState.open) return null;
+
+  return h('div', {
+    id: 'confirm-overlay',
+    onClick: () => closeConfirm(false)
+  }, [
+    h('div', {
+      className: 'confirm-box',
+      key: 'box',
+      onClick: (event) => event.stopPropagation()
+    }, [
+      h('h4', { id: 'confirm-title', key: 'title' }, confirmState.title),
+      h('p', { id: 'confirm-msg', key: 'msg' }, confirmState.message),
+      h('div', { className: 'confirm-btns', key: 'btns' }, [
+        h('button', {
+          className: 'btn-confirm-no',
+          type: 'button',
+          onClick: () => closeConfirm(false),
+          key: 'no'
+        }, 'Batal'),
+        h('button', {
+          className: 'btn-confirm-yes',
+          id: 'confirm-ok',
+          type: 'button',
+          onClick: () => closeConfirm(true),
+          key: 'yes'
+        }, confirmState.okLabel)
+      ])
+    ])
+  ]);
+}
+
+class PageErrorBoundary extends ReactLib.Component {
+  constructor(props) {
+    super(props);
+    this.state = { hasError: false };
+  }
+
+  static getDerivedStateFromError() {
+    return { hasError: true };
+  }
+
+  componentDidCatch() {}
+
+  render() {
+    if (this.state.hasError) {
+      return h('div', { className: 'error-state', style: { minHeight: '220px' } }, [
+        h('h3', { key: 'title' }, 'Halaman gagal dimuat'),
+        h('p', { key: 'copy' }, 'Menu ini sedang diperbaiki. Silakan pilih menu lain dulu.')
+      ]);
+    }
+    return this.props.children;
+  }
+}
+
+function App() {
+  const currentUser = window.APP_SESSION?.user || {};
+  const userCapabilities = ReactLib.useMemo(() => resolveUserCapabilities(), []);
+  const menuSections = ReactLib.useMemo(() => filterMenuByAccess(MENU_SECTIONS, userCapabilities), [userCapabilities]);
+  const allMenuItems = ReactLib.useMemo(() => flattenMenuItems(menuSections), [menuSections]);
+  const fallbackPage = { page: '', title: 'Tidak ada menu', sub: 'Hak akses untuk level ini belum diatur.' };
+  const defaultPage = allMenuItems[0] || fallbackPage;
+  const [activePage, setActivePage] = ReactLib.useState(() => {
+    const saved = window.localStorage.getItem(MENU_STORAGE_KEY);
+    const found = allMenuItems.find((item) => item.page === saved || item.title === saved);
+    return found || defaultPage;
+  });
+  const [refreshTick, setRefreshTick] = ReactLib.useState(0);
+  const [menuBadges, setMenuBadges] = ReactLib.useState({});
+  const [mobileMenuOpen, setMobileMenuOpen] = ReactLib.useState(false);
+
+  ReactLib.useEffect(() => {
+    window.localStorage.setItem(MENU_STORAGE_KEY, String(activePage.page || activePage.title || ''));
+  }, [activePage]);
+
+  ReactLib.useEffect(() => {
+    if (!allMenuItems.length) {
+      setActivePage(fallbackPage);
+      return;
+    }
+    const currentPage = String(activePage?.page || '').trim();
+    const exists = allMenuItems.some((item) => String(item?.page || '').trim() === currentPage);
+    if (!exists) {
+      setActivePage(allMenuItems[0]);
+    }
+  }, [activePage?.page, allMenuItems]);
+
+  const loadMenuBadges = ReactLib.useCallback(async () => {
+    const fetchTotalData = async (url) => {
+      const response = await fetch(url, {
+        method: 'GET',
+        credentials: 'same-origin',
+        headers: { Accept: 'application/json' }
+      }).catch(() => null);
+      if (!response || !response.ok) return 0;
+      const json = await response.json().catch(() => null);
+      if (!json || json.success === false) return 0;
+      return Number(json.totalData || json.data?.totalData || 0);
+    };
+
+    try {
+      const [salesOrderTotal, woBaruTotal, woProsesTotal] = await Promise.all([
+        fetchTotalData('./api/sales-order/list?page=1&limit=1'),
+        fetchTotalData('./api/work-order/list?page=1&limit=1'),
+        fetchTotalData('./api/work-order-proses/list?page=1&limit=1')
+      ]);
+      setMenuBadges({
+        'sales-order': Number(salesOrderTotal || 0),
+        'tiket-baru': Number(woBaruTotal || 0),
+        'tiket-proses': Number(woProsesTotal || 0)
+      });
+    } catch (error) {}
+  }, []);
+
+  ReactLib.useEffect(() => {
+    loadMenuBadges();
+  }, [loadMenuBadges]);
+
+  ReactLib.useEffect(() => {
+    const isRefreshSuspended = () => window.__webBaruSuspendRefresh === true;
+    const bump = () => {
+      if (isRefreshSuspended()) return;
+      setRefreshTick((value) => value + 1);
+    };
+    const handleVisible = () => {
+      if (document.visibilityState === 'visible') {
+        if (isRefreshSuspended()) return;
+        bump();
+        loadMenuBadges();
+      }
+    };
+    const handleFocus = () => {
+      if (isRefreshSuspended()) return;
+      bump();
+      loadMenuBadges();
+    };
+    const handleDataChanged = () => {
+      if (isRefreshSuspended()) return;
+      bump();
+      loadMenuBadges();
+    };
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        if (isRefreshSuspended()) return;
+        bump();
+        loadMenuBadges();
+      }
+    }, 30000);
+    window.addEventListener('focus', handleFocus);
+    window.addEventListener('web-baru:data-changed', handleDataChanged);
+    document.addEventListener('visibilitychange', handleVisible);
+    return () => {
+      window.clearInterval(interval);
+      window.removeEventListener('focus', handleFocus);
+      window.removeEventListener('web-baru:data-changed', handleDataChanged);
+      document.removeEventListener('visibilitychange', handleVisible);
+    };
+  }, [loadMenuBadges]);
+
+  const handleLogout = ReactLib.useCallback(async () => {
+    try {
+      await fetch('./api/logout', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { Accept: 'application/json' }
+      });
+    } catch (error) {}
+    window.location.href = './login.html';
+  }, []);
+
+  const openPageByKey = ReactLib.useCallback((pageKey) => {
+    const target = allMenuItems.find((item) => String(item.page || '') === String(pageKey || ''));
+    if (target) setActivePage(target);
+  }, [allMenuItems]);
+
+  const routeKey = String(activePage?.page || normalizePageTitle(activePage?.title));
+
+  let pageNode;
+  if (routeKey === 'dashboard') {
+    pageNode = pageLoader(DashboardPage, { refreshTick });
+  } else if (routeKey === 'sales-order') {
+    pageNode = pageLoader(SalesOrderPage, { refreshTick });
+  } else if (routeKey === 'sales-order-reject') {
+    pageNode = pageLoader(SalesOrderRejectPage);
+  } else if (routeKey === 'tiket-baru') {
+    pageNode = pageLoader(WorkOrderBaruPage, { refreshTick });
+  } else if (routeKey === 'tiket-proses') {
+    pageNode = pageLoader(WorkOrderProsesPage, { refreshTick });
+  } else if (routeKey === 'tiket-selesai') {
+    pageNode = pageLoader(WorkOrderSelesaiPage, { refreshTick });
+  } else if (routeKey === 'status-ont') {
+    pageNode = pageLoader(StatusOntPage, { refreshTick });
+  } else if (routeKey === 'pppoe-aktif') {
+    pageNode = pageLoader(PPPoEAktifPage, { refreshTick });
+  } else if (routeKey === 'status-pelanggan') {
+    pageNode = pageLoader(StatusPelangganPage, { refreshTick });
+  } else if (routeKey === 'pelanggan-aktif') {
+    pageNode = pageLoader(PelangganAktifPage, { refreshTick });
+  } else if (routeKey === 'pelanggan-corporate') {
+    pageNode = pageLoader(PelangganCorporatePage, { refreshTick });
+  } else if (routeKey === 'pelanggan-soho') {
+    pageNode = pageLoader(PelangganSohoPage, { refreshTick });
+  } else if (routeKey === 'potensi-dismantle') {
+    pageNode = pageLoader(PotensiDismantlePage, { refreshTick });
+  } else if (routeKey === 'retail') {
+    pageNode = pageLoader(RetailTagihanPage, { refreshTick });
+  } else if (routeKey === 'corporate') {
+    pageNode = pageLoader(CorporateTagihanPage, { refreshTick });
+  } else if (routeKey === 'transaksi-keuangan') {
+    pageNode = pageLoader(FinanceTransaksiPage, { refreshTick });
+  } else if (routeKey === 'laporan-laba-rugi') {
+    pageNode = pageLoader(FinanceLabaRugiPage, { refreshTick });
+  } else if (routeKey === 'laporan-arus-kas') {
+    pageNode = pageLoader(FinanceArusKasPage, { refreshTick });
+  } else if (routeKey === 'laporan-perubahan-ekuitas') {
+    pageNode = pageLoader(FinancePerubahanEkuitasPage, { refreshTick });
+  } else if (routeKey === 'laporan-keuangan') {
+    pageNode = pageLoader(FinanceOverviewPage, { refreshTick, onOpenPage: openPageByKey });
+  } else if (routeKey === 'daftar-akun') {
+    pageNode = pageLoader(DaftarAkunPage, { refreshTick });
+  } else if (routeKey === 'marketing-performance') {
+    pageNode = pageLoader(MarketingPerformancePage, { refreshTick });
+  } else if (routeKey === 'marketing-group-performance') {
+    pageNode = pageLoader(MarketingGroupPerformancePage, { refreshTick });
+  } else if (routeKey === 'teknisi-productivity') {
+    pageNode = pageLoader(TeknisiProductivityPage, { refreshTick });
+  } else if (routeKey === 'sales-funnel') {
+    pageNode = pageLoader(SalesFunnelPage, { refreshTick });
+  } else if (routeKey === 'churn-dismantle') {
+    pageNode = pageLoader(ChurnDismantlePage, { refreshTick });
+  } else if (routeKey === 'customer-growth') {
+    pageNode = pageLoader(CustomerGrowthPage, { refreshTick });
+  } else if (routeKey === 'package-composition') {
+    pageNode = pageLoader(PackageCompositionPage, { refreshTick });
+  } else if (routeKey === 'odp-occupancy') {
+    pageNode = pageLoader(OdpOccupancyPage, { refreshTick });
+  } else if (routeKey === 'piutang-pelanggan') {
+    pageNode = pageLoader(PiutangPelangganPage, { refreshTick });
+  } else if (routeKey === 'custom-pesan') {
+    pageNode = pageLoader(CustomPesanPage, { refreshTick });
+  } else if (routeKey === 'paket') {
+    pageNode = pageLoader(PaketPage, { refreshTick });
+  } else if (routeKey === 'add-on') {
+    pageNode = pageLoader(AddOnPage, { refreshTick });
+  } else if (routeKey === 'profil-mikrotik') {
+    pageNode = pageLoader(ProfilMikrotikPage, { refreshTick });
+  } else if (routeKey === 'mikrotik') {
+    pageNode = pageLoader(MikrotikPage, { refreshTick });
+  } else if (routeKey === 'olt') {
+    pageNode = pageLoader(OltPage, { refreshTick });
+  } else if (routeKey === 'card-olt') {
+    pageNode = pageLoader(CardOltPage, { refreshTick });
+  } else if (routeKey === 'port-olt') {
+    pageNode = pageLoader(PortOltPage, { refreshTick });
+  } else if (routeKey === 'odc') {
+    pageNode = pageLoader(OdcPage, { refreshTick });
+  } else if (routeKey === 'splitterodc') {
+    pageNode = pageLoader(SplitterOdcPage, { refreshTick });
+  } else if (routeKey === 'odp') {
+    pageNode = pageLoader(OdpPage, { refreshTick });
+  } else if (routeKey === 'users') {
+    pageNode = pageLoader(UsersPage, { refreshTick });
+  } else if (routeKey === 'marketing-group') {
+    pageNode = pageLoader(MarketingGroupPage, { refreshTick });
+  } else if (routeKey === 'kpi-target') {
+    pageNode = pageLoader(KpiTargetPage, { refreshTick });
+  } else if (routeKey === 'user-level') {
+    pageNode = pageLoader(UserLevelPage, { refreshTick });
+  } else if (routeKey === 'akses-menu') {
+    pageNode = pageLoader(AksesMenuPage, { refreshTick });
+  } else if (routeKey === 'scope-map') {
+    pageNode = pageLoader(ScopeMapPage, { refreshTick });
+  } else if (routeKey === 'payment-gate') {
+    pageNode = pageLoader(PaymentGatePage, { refreshTick });
+  } else {
+    pageNode = h(StaticPage, { title: activePage?.title, sub: activePage?.sub });
+  }
+
+  return h('div', { className: 'layout' }, [
+    h(LegacyToastHost, { key: 'toast-host' }),
+    h(LegacyConfirmHost, { key: 'confirm-host' }),
+    h(Sidebar, {
+      activePage,
+      onSelect: setActivePage,
+      menuBadges,
+      mobileOpen: mobileMenuOpen,
+      onClose: () => setMobileMenuOpen(false),
+      currentUser,
+      menuSections,
+      key: 'sidebar'
+    }),
+    h('main', { className: 'main', key: 'main' }, [
+      h(Topbar, { activePage, onLogout: handleLogout, onOpenMenu: () => setMobileMenuOpen(true), key: 'topbar' }),
+      h('div', { className: 'page', key: 'page' }, h(PageErrorBoundary, { key: routeKey }, pageNode))
+    ])
+  ]);
+}
+
+const root = ReactDOMLib.createRoot(document.getElementById('app-root'));
+async function bootWebBaruApp() {
+  try {
+    const session = await ensureWebBaruAuth();
+    if (!session.authenticated) {
+      window.location.href = './login.html';
+      return;
+    }
+    root.render(h(App));
+  } catch (error) {
+    const host = document.getElementById('app-root');
+    if (host) {
+      host.innerHTML = `
+        <div class="boot-screen">
+          <div class="boot-card">
+            <div>
+              <strong>Boot gagal</strong>
+              <span>Silakan refresh halaman atau login ulang.</span>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+  }
+}
+
+bootWebBaruApp();

@@ -1,0 +1,630 @@
+package controllers
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
+
+	"superspace/rest-api-go/models"
+	"superspace/rest-api-go/utils"
+)
+
+type UserLevelController struct {
+	App *models.AppContext
+}
+
+func NewUserLevelController(app *models.AppContext) *UserLevelController {
+	return &UserLevelController{App: app}
+}
+
+type userLevelDefault struct {
+	Code  string
+	Label string
+	Sort  int
+}
+
+func userLevelDefaults() []userLevelDefault {
+	return []userLevelDefault{
+		{Code: "superuser", Label: "Superuser", Sort: 10},
+		{Code: "admin", Label: "Admin", Sort: 20},
+		{Code: "marketing", Label: "Marketing", Sort: 30},
+		{Code: "teknisi", Label: "Teknisi", Sort: 40},
+		{Code: "manager_operasional", Label: "Manager Operasional", Sort: 50},
+		{Code: "manager_cabang", Label: "Manager Cabang", Sort: 60},
+		{Code: "finance_pusat", Label: "Finance Pusat", Sort: 70},
+		{Code: "finance_cabang", Label: "Finance Cabang", Sort: 80},
+		{Code: "direktur_finance", Label: "Direktur Finance", Sort: 90},
+		{Code: "branch_manager", Label: "Branch Manager", Sort: 100},
+		{Code: "direktur_operasional", Label: "Direktur Operasional", Sort: 110},
+		{Code: "noc", Label: "NOC", Sort: 120},
+		{Code: "user", Label: "User Pelanggan", Sort: 130},
+	}
+}
+
+func userLevelTableHasColumn(ctx context.Context, db *sql.DB, tableName, columnName string) bool {
+	var total int
+	err := db.QueryRowContext(ctx, `
+		SELECT COUNT(*)
+		FROM information_schema.COLUMNS
+		WHERE TABLE_SCHEMA = DATABASE()
+		  AND TABLE_NAME = ?
+		  AND COLUMN_NAME = ?
+	`, tableName, columnName).Scan(&total)
+	return err == nil && total > 0
+}
+
+func userLevelTableHasIndex(ctx context.Context, db *sql.DB, tableName, indexName string) bool {
+	var total int
+	err := db.QueryRowContext(ctx, `
+		SELECT COUNT(*)
+		FROM information_schema.STATISTICS
+		WHERE TABLE_SCHEMA = DATABASE()
+		  AND TABLE_NAME = ?
+		  AND INDEX_NAME = ?
+	`, tableName, indexName).Scan(&total)
+	return err == nil && total > 0
+}
+
+func userLevelEnsureSchema(ctx context.Context, db *sql.DB, perusahaan string) {
+	_, _ = db.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS tb_user_level (
+			id_user_level INT AUTO_INCREMENT PRIMARY KEY,
+			perusahaan VARCHAR(100) NOT NULL DEFAULT '',
+			kode_level VARCHAR(100) NOT NULL,
+			nama_level VARCHAR(150) NOT NULL,
+			urutan INT NOT NULL DEFAULT 0,
+			na CHAR(1) NOT NULL DEFAULT '0',
+			created_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP,
+			updated_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+			UNIQUE KEY uniq_company_kode_level (perusahaan, kode_level)
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+	`)
+	if !userLevelTableHasColumn(ctx, db, "tb_user_level", "perusahaan") {
+		_, _ = db.ExecContext(ctx, `ALTER TABLE tb_user_level ADD COLUMN perusahaan VARCHAR(100) NOT NULL DEFAULT '' AFTER id_user_level`)
+	}
+	if userLevelTableHasIndex(ctx, db, "tb_user_level", "uniq_kode_level") {
+		_, _ = db.ExecContext(ctx, `ALTER TABLE tb_user_level DROP INDEX uniq_kode_level`)
+	}
+	if !userLevelTableHasIndex(ctx, db, "tb_user_level", "uniq_company_kode_level") {
+		_, _ = db.ExecContext(ctx, `ALTER TABLE tb_user_level ADD UNIQUE KEY uniq_company_kode_level (perusahaan, kode_level)`)
+	}
+	if strings.TrimSpace(perusahaan) != "" {
+		_, _ = db.ExecContext(ctx, `UPDATE tb_user_level SET perusahaan = ? WHERE COALESCE(perusahaan,'') = ''`, strings.TrimSpace(perusahaan))
+	}
+}
+
+func userLevelSeedDefaults(ctx context.Context, db *sql.DB, perusahaan string) {
+	userLevelEnsureSchema(ctx, db, perusahaan)
+	if strings.TrimSpace(perusahaan) == "" {
+		return
+	}
+	stmt, err := db.PrepareContext(ctx, `
+		INSERT IGNORE INTO tb_user_level (perusahaan, kode_level, nama_level, urutan, na)
+		VALUES (?, ?, ?, ?, '0')
+	`)
+	if err != nil {
+		return
+	}
+	defer stmt.Close()
+	for _, item := range userLevelDefaults() {
+		_, _ = stmt.ExecContext(ctx, strings.TrimSpace(perusahaan), utils.NormalizeRole(item.Code), item.Label, item.Sort)
+	}
+}
+
+func userLevelScopeKeys() []map[string]string {
+	return []map[string]string{
+		{"key": "pelanggan", "label": "Scope Pelanggan"},
+		{"key": "wo_baru", "label": "Scope Tiket Baru"},
+		{"key": "wo_proses", "label": "Scope Tiket Proses"},
+		{"key": "wo_selesai", "label": "Scope Tiket Selesai"},
+		{"key": "tagihan", "label": "Scope Tagihan"},
+		{"key": "sales_order", "label": "Scope Sales Order"},
+		{"key": "sales_order_reject", "label": "Scope Sales Order Reject"},
+		{"key": "pelanggan_corporate", "label": "Scope Pelanggan Corporate"},
+		{"key": "pelanggan_soho", "label": "Scope Pelanggan SOHO"},
+		{"key": "tagihan_corporate", "label": "Scope Tagihan Corporate"},
+		{"key": "tagihan_soho", "label": "Scope Tagihan SOHO"},
+		{"key": "dashboard", "label": "Scope Dashboard"},
+		{"key": "marketing_group_performance", "label": "Scope Performa Group Marketing"},
+		{"key": "marketing_performance", "label": "Scope Performa Marketing Individu"},
+		{"key": "sales_funnel", "label": "Scope Funnel Sales"},
+		{"key": "teknisi_productivity", "label": "Scope Produktivitas Teknisi"},
+		{"key": "churn_dismantle", "label": "Scope Churn / Dismantle"},
+		{"key": "customer_growth", "label": "Scope Pertumbuhan Pelanggan"},
+		{"key": "package_composition", "label": "Scope Komposisi Paket"},
+	}
+}
+
+func userLevelScopeOptions() []map[string]string {
+	return []map[string]string{
+		{"value": "all", "label": "Semua Data"},
+		{"value": "own_marketing", "label": "Data Marketing Sendiri"},
+		{"value": "own_cabang", "label": "Data Cabang Sendiri"},
+		{"value": "own_teknisi", "label": "Data Teknisi Sendiri"},
+		{"value": "none", "label": "Tidak Bisa Lihat Data"},
+	}
+}
+
+func userLevelScopeDefaults(levelCode string) map[string]string {
+	code := utils.NormalizeRole(levelCode)
+	base := map[string]string{}
+	for _, key := range userLevelScopeKeys() {
+		base[key["key"]] = "all"
+	}
+	switch code {
+	case "marketing":
+		base["pelanggan"] = "own_marketing"
+		base["wo_baru"] = "own_marketing"
+		base["wo_proses"] = "own_marketing"
+		base["wo_selesai"] = "own_marketing"
+		base["tagihan"] = "own_marketing"
+		base["tagihan_soho"] = "own_marketing"
+		base["marketing_group_performance"] = "own_marketing"
+		base["marketing_performance"] = "own_marketing"
+		base["sales_funnel"] = "own_marketing"
+		base["churn_dismantle"] = "own_marketing"
+		base["customer_growth"] = "own_marketing"
+		base["package_composition"] = "own_marketing"
+	case "teknisi":
+		base["teknisi_productivity"] = "own_teknisi"
+	case "user":
+		base["marketing_group_performance"] = "none"
+		base["marketing_performance"] = "none"
+		base["sales_funnel"] = "none"
+		base["teknisi_productivity"] = "none"
+		base["churn_dismantle"] = "none"
+		base["customer_growth"] = "none"
+		base["package_composition"] = "none"
+	}
+	return base
+}
+
+func userLevelRequireUser(w http.ResponseWriter, r *http.Request) (*models.User, bool) {
+	user := utils.CurrentUser(r)
+	if user == nil || user.ID <= 0 {
+		utils.Error(w, http.StatusUnauthorized, "Token login tidak valid", nil)
+		return nil, false
+	}
+	return user, true
+}
+
+func userLevelAllowedRegex() *regexp.Regexp {
+	return regexp.MustCompile(`^[a-z0-9_]+$`)
+}
+
+func userLevelParsePayload(r *http.Request) (map[string]string, error) {
+	contentType := strings.ToLower(strings.TrimSpace(strings.Split(r.Header.Get("Content-Type"), ";")[0]))
+	payload := map[string]string{}
+	if strings.Contains(contentType, "application/json") || contentType == "" {
+		var body map[string]interface{}
+		if err := utils.DecodeJSON(r, &body); err != nil {
+			return nil, fmt.Errorf("Body JSON tidak valid")
+		}
+		for key, value := range body {
+			payload[key] = strings.TrimSpace(fmt.Sprintf("%v", value))
+		}
+		return payload, nil
+	}
+
+	if err := r.ParseMultipartForm(32 << 20); err != nil && err != http.ErrNotMultipart {
+		if err := r.ParseForm(); err != nil {
+			return nil, fmt.Errorf("Form request tidak valid")
+		}
+	}
+	for key, values := range r.Form {
+		if len(values) == 0 {
+			continue
+		}
+		payload[key] = strings.TrimSpace(values[0])
+	}
+	return payload, nil
+}
+
+func (c *UserLevelController) List(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		utils.Error(w, http.StatusMethodNotAllowed, "Method tidak diizinkan", nil)
+		return
+	}
+	user, ok := userLevelRequireUser(w, r)
+	if !ok {
+		return
+	}
+	if err := utils.RequireAccessKey(r.Context(), c.App.DB, user, "page.user-level"); err != nil {
+		utils.Error(w, http.StatusForbidden, "Anda tidak memiliki akses level user", nil)
+		return
+	}
+	perusahaan := strings.TrimSpace(user.Perusahaan)
+	userLevelSeedDefaults(r.Context(), c.App.DB, perusahaan)
+
+	simple := strings.TrimSpace(r.URL.Query().Get("simple")) == "1"
+	search := strings.TrimSpace(r.URL.Query().Get("search"))
+	limit, _ := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("limit")))
+	if limit <= 0 {
+		limit = 10
+	}
+	page, _ := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("page")))
+	if page <= 0 {
+		page = 1
+	}
+	offset := (page - 1) * limit
+
+	where := "WHERE na = '0'"
+	args := make([]interface{}, 0)
+	if perusahaan != "" {
+		where += " AND perusahaan = ?"
+		args = append(args, perusahaan)
+	}
+	queryArgs := append([]interface{}{}, args...)
+	rows, err := c.App.DB.QueryContext(r.Context(), `
+		SELECT id_user_level, COALESCE(kode_level,''), COALESCE(nama_level,''), COALESCE(urutan,0)
+		FROM tb_user_level
+		`+where+`
+		ORDER BY urutan ASC, nama_level ASC
+	`, queryArgs...)
+	if err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal memuat level user", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	defer rows.Close()
+
+	allData := make([]map[string]interface{}, 0)
+	for rows.Next() {
+		var id, sort int
+		var code, label string
+		if scanErr := rows.Scan(&id, &code, &label, &sort); scanErr != nil {
+			continue
+		}
+		normCode := utils.NormalizeRole(code)
+		if search != "" {
+			searchLower := strings.ToLower(search)
+			if !strings.Contains(strings.ToLower(normCode), searchLower) && !strings.Contains(strings.ToLower(label), searchLower) {
+				continue
+			}
+		}
+		item := map[string]interface{}{
+			"id":    id,
+			"code":  normCode,
+			"label": label,
+			"sort":  sort,
+		}
+		scopeDefaults := userLevelScopeDefaults(normCode)
+		item["scope_pelanggan"] = scopeDefaults["pelanggan"]
+		item["scope_wo_baru"] = scopeDefaults["wo_baru"]
+		item["scope_wo_proses"] = scopeDefaults["wo_proses"]
+		item["scope_wo_selesai"] = scopeDefaults["wo_selesai"]
+		item["scope_tagihan"] = scopeDefaults["tagihan"]
+		item["scopes"] = scopeDefaults
+		allData = append(allData, item)
+	}
+
+	if simple {
+		utils.Success(w, "Daftar level user", map[string]interface{}{
+			"data":          allData,
+			"scope_keys":    userLevelScopeKeys(),
+			"scope_options": userLevelScopeOptions(),
+		})
+		return
+	}
+
+	totalData := len(allData)
+	totalPages := totalData / limit
+	if totalData%limit != 0 {
+		totalPages++
+	}
+	if totalPages <= 0 {
+		totalPages = 1
+	}
+	start := offset
+	if start > totalData {
+		start = totalData
+	}
+	end := start + limit
+	if end > totalData {
+		end = totalData
+	}
+	pageData := allData[start:end]
+
+	utils.Success(w, "Daftar level user", map[string]interface{}{
+		"data":          pageData,
+		"total_pages":   totalPages,
+		"current_page":  page,
+		"total_data":    totalData,
+		"scope_keys":    userLevelScopeKeys(),
+		"scope_options": userLevelScopeOptions(),
+	})
+}
+
+func (c *UserLevelController) Detail(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		utils.Error(w, http.StatusMethodNotAllowed, "Method tidak diizinkan", nil)
+		return
+	}
+	user, ok := userLevelRequireUser(w, r)
+	if !ok {
+		return
+	}
+	if err := utils.RequireAccessKey(r.Context(), c.App.DB, user, "page.user-level"); err != nil {
+		utils.Error(w, http.StatusForbidden, "Anda tidak memiliki akses level user", nil)
+		return
+	}
+	perusahaan := strings.TrimSpace(user.Perusahaan)
+	userLevelSeedDefaults(r.Context(), c.App.DB, perusahaan)
+
+	id, _ := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("id")))
+	if id <= 0 {
+		utils.Error(w, http.StatusBadRequest, "ID level user tidak valid", nil)
+		return
+	}
+
+	query := `
+		SELECT id_user_level, COALESCE(kode_level,''), COALESCE(nama_level,''), COALESCE(urutan,0)
+		FROM tb_user_level
+		WHERE id_user_level = ? AND na = '0'`
+	args := []interface{}{id}
+	if perusahaan != "" {
+		query += " AND perusahaan = ?"
+		args = append(args, perusahaan)
+	}
+	query += " LIMIT 1"
+	var levelID, sort int
+	var code, label string
+	err := c.App.DB.QueryRowContext(r.Context(), query, args...).Scan(&levelID, &code, &label, &sort)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			utils.Error(w, http.StatusNotFound, "Data level user tidak ditemukan", nil)
+			return
+		}
+		utils.Error(w, http.StatusInternalServerError, "Gagal memuat detail level user", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+
+	normCode := utils.NormalizeRole(code)
+	utils.Success(w, "Detail level user", map[string]interface{}{
+		"id":            levelID,
+		"code":          normCode,
+		"label":         label,
+		"sort":          sort,
+		"scopes":        userLevelScopeDefaults(normCode),
+		"scope_keys":    userLevelScopeKeys(),
+		"scope_options": userLevelScopeOptions(),
+	})
+}
+
+func (c *UserLevelController) Add(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		utils.Error(w, http.StatusMethodNotAllowed, "Method tidak diizinkan", nil)
+		return
+	}
+	user, ok := userLevelRequireUser(w, r)
+	if !ok {
+		return
+	}
+	if err := utils.RequireAccessKey(r.Context(), c.App.DB, user, "action.user-level.add"); err != nil {
+		utils.Error(w, http.StatusForbidden, "Anda tidak memiliki akses tambah level user", nil)
+		return
+	}
+	perusahaan := strings.TrimSpace(user.Perusahaan)
+	userLevelSeedDefaults(r.Context(), c.App.DB, perusahaan)
+
+	payload, err := userLevelParsePayload(r)
+	if err != nil {
+		utils.Error(w, http.StatusBadRequest, err.Error(), nil)
+		return
+	}
+	code := utils.NormalizeRole(payload["code"])
+	label := strings.TrimSpace(payload["label"])
+	sort, _ := strconv.Atoi(strings.TrimSpace(payload["sort"]))
+	if code == "" || label == "" {
+		utils.Error(w, http.StatusBadRequest, "Kode level dan nama level wajib diisi", nil)
+		return
+	}
+	if !userLevelAllowedRegex().MatchString(code) {
+		utils.Error(w, http.StatusBadRequest, "Kode level hanya boleh huruf kecil, angka, dan underscore", nil)
+		return
+	}
+	var existingID int
+	query := `
+		SELECT id_user_level
+		FROM tb_user_level
+		WHERE perusahaan = ? AND kode_level = ? AND na = '0'
+		LIMIT 1`
+	if err := c.App.DB.QueryRowContext(r.Context(), query, perusahaan, code).Scan(&existingID); err == nil && existingID > 0 {
+		utils.Error(w, http.StatusBadRequest, "Kode level sudah digunakan", nil)
+		return
+	}
+
+	_, err = c.App.DB.ExecContext(r.Context(), `
+		INSERT INTO tb_user_level (perusahaan, kode_level, nama_level, urutan, na)
+		VALUES (?, ?, ?, ?, '0')
+	`, perusahaan, code, label, sort)
+	if err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal menyimpan level user", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	utils.Success(w, "Level user berhasil ditambahkan", map[string]interface{}{})
+}
+
+func (c *UserLevelController) Update(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		utils.Error(w, http.StatusMethodNotAllowed, "Method tidak diizinkan", nil)
+		return
+	}
+	user, ok := userLevelRequireUser(w, r)
+	if !ok {
+		return
+	}
+	if err := utils.RequireAccessKey(r.Context(), c.App.DB, user, "action.user-level.edit"); err != nil {
+		utils.Error(w, http.StatusForbidden, "Anda tidak memiliki akses edit level user", nil)
+		return
+	}
+	perusahaan := strings.TrimSpace(user.Perusahaan)
+	userLevelSeedDefaults(r.Context(), c.App.DB, perusahaan)
+
+	payload, err := userLevelParsePayload(r)
+	if err != nil {
+		utils.Error(w, http.StatusBadRequest, err.Error(), nil)
+		return
+	}
+	id, _ := strconv.Atoi(strings.TrimSpace(payload["id"]))
+	code := utils.NormalizeRole(payload["code"])
+	label := strings.TrimSpace(payload["label"])
+	sort, _ := strconv.Atoi(strings.TrimSpace(payload["sort"]))
+	if id <= 0 || code == "" || label == "" {
+		utils.Error(w, http.StatusBadRequest, "Data level user belum lengkap", nil)
+		return
+	}
+	if !userLevelAllowedRegex().MatchString(code) {
+		utils.Error(w, http.StatusBadRequest, "Kode level hanya boleh huruf kecil, angka, dan underscore", nil)
+		return
+	}
+
+	var oldCode string
+	query := `
+		SELECT COALESCE(kode_level,'')
+		FROM tb_user_level
+		WHERE id_user_level = ? AND perusahaan = ? AND na = '0'
+		LIMIT 1`
+	err = c.App.DB.QueryRowContext(r.Context(), query, id, perusahaan).Scan(&oldCode)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			utils.Error(w, http.StatusNotFound, "Level user tidak ditemukan", nil)
+			return
+		}
+		utils.Error(w, http.StatusInternalServerError, "Gagal memuat level user", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	oldCode = utils.NormalizeRole(oldCode)
+
+	var duplicateID int
+	dupQuery := `
+		SELECT id_user_level
+		FROM tb_user_level
+		WHERE perusahaan = ? AND kode_level = ? AND id_user_level <> ? AND na = '0'
+		LIMIT 1`
+	if err := c.App.DB.QueryRowContext(r.Context(), dupQuery, perusahaan, code, id).Scan(&duplicateID); err == nil && duplicateID > 0 {
+		utils.Error(w, http.StatusBadRequest, "Kode level sudah digunakan", nil)
+		return
+	}
+
+	tx, txErr := c.App.DB.BeginTx(r.Context(), nil)
+	if txErr != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal memulai transaksi level user", map[string]interface{}{"detail": txErr.Error()})
+		return
+	}
+	rollback := true
+	defer func() {
+		if rollback {
+			_ = tx.Rollback()
+		}
+	}()
+
+	_, err = tx.ExecContext(r.Context(), `
+		UPDATE tb_user_level
+		SET kode_level = ?, nama_level = ?, urutan = ?
+		WHERE id_user_level = ? AND perusahaan = ?
+	`, code, label, sort, id, perusahaan)
+	if err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal menyimpan perubahan level user", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+
+	if oldCode != code {
+		_, _ = tx.ExecContext(r.Context(), `UPDATE tb_user SET level = ? WHERE perusahaan = ? AND level = ?`, code, perusahaan, oldCode)
+		_, _ = tx.ExecContext(r.Context(), `UPDATE tb_akses_menu SET level = ? WHERE perusahaan = ? AND level = ?`, code, perusahaan, oldCode)
+	}
+
+	if err = tx.Commit(); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal commit perubahan level user", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	rollback = false
+
+	utils.Success(w, "Level user berhasil diperbarui", map[string]interface{}{})
+}
+
+func (c *UserLevelController) Delete(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		utils.Error(w, http.StatusMethodNotAllowed, "Method tidak diizinkan", nil)
+		return
+	}
+	user, ok := userLevelRequireUser(w, r)
+	if !ok {
+		return
+	}
+	if err := utils.RequireAccessKey(r.Context(), c.App.DB, user, "action.user-level.delete"); err != nil {
+		utils.Error(w, http.StatusForbidden, "Anda tidak memiliki akses hapus level user", nil)
+		return
+	}
+	perusahaan := strings.TrimSpace(user.Perusahaan)
+	userLevelSeedDefaults(r.Context(), c.App.DB, perusahaan)
+
+	payload, err := userLevelParsePayload(r)
+	if err != nil {
+		utils.Error(w, http.StatusBadRequest, err.Error(), nil)
+		return
+	}
+	id, _ := strconv.Atoi(strings.TrimSpace(payload["id"]))
+	if id <= 0 {
+		utils.Error(w, http.StatusBadRequest, "ID level user tidak valid", nil)
+		return
+	}
+
+	var code string
+	err = c.App.DB.QueryRowContext(r.Context(), `
+		SELECT COALESCE(kode_level,'')
+		FROM tb_user_level
+		WHERE id_user_level = ? AND perusahaan = ? AND na = '0'
+		LIMIT 1
+	`, id, perusahaan).Scan(&code)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			utils.Error(w, http.StatusNotFound, "Level user tidak ditemukan", nil)
+			return
+		}
+		utils.Error(w, http.StatusInternalServerError, "Gagal memuat level user", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	code = utils.NormalizeRole(code)
+
+	var totalUsed int
+	if err := c.App.DB.QueryRowContext(r.Context(), `
+		SELECT COUNT(*)
+		FROM tb_user
+		WHERE perusahaan = ? AND level = ? AND na != '-1'
+	`, perusahaan, code).Scan(&totalUsed); err == nil && totalUsed > 0 {
+		utils.Error(w, http.StatusBadRequest, "Level user masih dipakai oleh data pengguna", nil)
+		return
+	}
+
+	tx, txErr := c.App.DB.BeginTx(r.Context(), nil)
+	if txErr != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal memulai transaksi hapus level user", map[string]interface{}{"detail": txErr.Error()})
+		return
+	}
+	rollback := true
+	defer func() {
+		if rollback {
+			_ = tx.Rollback()
+		}
+	}()
+
+	_, err = tx.ExecContext(r.Context(), `UPDATE tb_user_level SET na = '1' WHERE id_user_level = ? AND perusahaan = ?`, id, perusahaan)
+	if err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal menghapus level user", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	_, _ = tx.ExecContext(r.Context(), `DELETE FROM tb_akses_menu WHERE perusahaan = ? AND level = ?`, perusahaan, code)
+	_, _ = tx.ExecContext(r.Context(), `DELETE FROM tb_user_level_scope WHERE perusahaan = ? AND kode_level = ?`, perusahaan, code)
+
+	if err = tx.Commit(); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal commit hapus level user", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	rollback = false
+
+	utils.Success(w, "Level user berhasil dihapus", map[string]interface{}{})
+}

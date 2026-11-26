@@ -1,0 +1,214 @@
+const ReactLib = window.React;
+const h = ReactLib.createElement;
+
+const MONTHS = [
+  { value: 1, label: 'Januari' },
+  { value: 2, label: 'Februari' },
+  { value: 3, label: 'Maret' },
+  { value: 4, label: 'April' },
+  { value: 5, label: 'Mei' },
+  { value: 6, label: 'Juni' },
+  { value: 7, label: 'Juli' },
+  { value: 8, label: 'Agustus' },
+  { value: 9, label: 'September' },
+  { value: 10, label: 'Oktober' },
+  { value: 11, label: 'November' },
+  { value: 12, label: 'Desember' }
+];
+const BULLET = '\u2022';
+
+function toPercent(value) {
+  return `${Number(value || 0).toFixed(2)}%`;
+}
+
+function summaryCard(label, value, color, bg) {
+  return h('div', {
+    style: {
+      border: '1px solid #e2e8f0',
+      borderRadius: '14px',
+      padding: '16px',
+      background: '#fff'
+    }
+  }, [
+    h('div', {
+      style: {
+        fontSize: '12px',
+        fontWeight: '700',
+        color: '#64748b',
+        textTransform: 'uppercase',
+        letterSpacing: '.04em'
+      }
+    }, label),
+    h('div', {
+      style: {
+        marginTop: '10px',
+        display: 'inline-flex',
+        alignItems: 'center',
+        padding: '8px 12px',
+        borderRadius: '999px',
+        background: bg,
+        color,
+        fontSize: '20px',
+        fontWeight: '800'
+      }
+    }, String(value))
+  ]);
+}
+
+export function SalesFunnelPage({ refreshTick = 0 }) {
+  const nowRef = ReactLib.useRef(new Date());
+  const now = nowRef.current;
+  const [filters, setFilters] = ReactLib.useState({
+    month: now.getMonth() + 1,
+    year: now.getFullYear(),
+    cabang: ''
+  });
+  const [state, setState] = ReactLib.useState({
+    status: 'loading',
+    summary: {},
+    rows: [],
+    periodLabel: '',
+    cabangList: [],
+    cabangLoaded: false,
+    message: ''
+  });
+
+  const load = ReactLib.useCallback(async (nextFilters, options = {}) => {
+    const silent = !!options.silent;
+    setState((current) => ({
+      ...current,
+      status: silent ? current.status : 'loading',
+      message: silent ? current.message : ''
+    }));
+
+    const params = new URLSearchParams({
+      month: String(nextFilters.month || now.getMonth() + 1),
+      year: String(nextFilters.year || now.getFullYear()),
+      cabang: String(nextFilters.cabang || ''),
+      include_cabang_list: state.cabangLoaded ? '0' : '1'
+    });
+    const response = await fetch(`./api/finance-report/sales-funnel?${params.toString()}`, {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json' }
+    }).catch(() => null);
+
+    if (!response) {
+      setState((current) => ({ ...current, status: 'error', message: 'Kesalahan koneksi saat memuat funnel sales.' }));
+      return;
+    }
+    const json = await response.json().catch(() => null);
+    if (!response.ok || !json || json.success === false) {
+      setState((current) => ({
+        ...current,
+        status: response.status === 401 ? 'unauthorized' : 'error',
+        message: json?.message || 'Gagal memuat funnel sales.'
+      }));
+      return;
+    }
+
+    setState((current) => ({
+      ...current,
+      status: 'ready',
+      summary: json.summary || {},
+      rows: Array.isArray(json.data) ? json.data : [],
+      periodLabel: String(json.filters?.period_label || ''),
+      cabangList: state.cabangLoaded ? current.cabangList : (Array.isArray(json.cabangList) ? json.cabangList : []),
+      cabangLoaded: state.cabangLoaded || Array.isArray(json.cabangList),
+      message: ''
+    }));
+  }, [state.cabangLoaded, now]);
+
+  ReactLib.useEffect(() => {
+    load(filters);
+  }, [load, filters.month, filters.year, filters.cabang]);
+
+  ReactLib.useEffect(() => {
+    if (!refreshTick) return;
+    load(filters, { silent: true });
+  }, [refreshTick]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  if (state.status === 'unauthorized') {
+    return h('div', { className: 'error-state' }, [h('h3', null, 'Sesi berakhir'), h('p', null, 'Silakan login ulang.')]);
+  }
+
+  const summary = state.summary || {};
+  const currentYear = now.getFullYear();
+  const years = [currentYear - 4, currentYear - 3, currentYear - 2, currentYear - 1, currentYear, currentYear + 1];
+  const metaText = `Periode ${state.periodLabel || '-'} ${BULLET} Conversion aktivasi ${toPercent(summary.conversion_rate)} dari SO masuk`;
+
+  return h('div', { className: 'section-card fade-in' }, [
+    h('div', { className: 'sc-head', style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px', flexWrap: 'wrap' } }, [
+      h('div', null, [
+        h('div', { className: 'sc-title' }, 'Funnel Sales'),
+        h('div', { className: 'sc-sub' }, 'Tahapan progress SO berdasarkan periode input')
+      ]),
+      h('div', { className: 'teknisi-filter-row' }, [
+        h('select', {
+          className: 'sales-select teknisi-filter-month',
+          value: String(filters.month),
+          onChange: (event) => setFilters((current) => ({ ...current, month: Number(event.target.value || current.month) }))
+        }, MONTHS.map((month) => h('option', { value: String(month.value), key: month.value }, month.label))),
+        h('select', {
+          className: 'sales-select teknisi-filter-year',
+          value: String(filters.year),
+          onChange: (event) => setFilters((current) => ({ ...current, year: Number(event.target.value || current.year) }))
+        }, years.map((year) => h('option', { value: String(year), key: year }, String(year)))),
+        h('select', {
+          className: 'sales-select teknisi-filter-branch',
+          value: String(filters.cabang),
+          onChange: (event) => setFilters((current) => ({ ...current, cabang: event.target.value || '' }))
+        }, [
+          h('option', { value: '' }, 'Semua Cabang'),
+          ...(state.cabangList || []).map((item) => h('option', { value: String(item.id || ''), key: item.id || item.nama }, item.nama || '-'))
+        ])
+      ])
+    ]),
+    h('div', { style: { padding: '20px' } }, [
+      state.status === 'loading'
+        ? h('div', { className: 'loading-state', style: { marginBottom: '14px' } }, [
+            h('div', { className: 'loading-spinner' }),
+            h('div', { className: 'loading-copy' }, [h('strong', null, 'Loading'), h('span', null, 'Memuat funnel sales.')])
+          ])
+        : null,
+      state.status === 'error'
+        ? h('div', { className: 'error-state' }, [h('h3', null, 'Gagal memuat Funnel Sales'), h('p', null, state.message || '-')])
+        : h(ReactLib.Fragment, null, [
+            h('div', {
+              style: {
+                display: 'grid',
+                gridTemplateColumns: 'repeat(auto-fit,minmax(170px,1fr))',
+                gap: '14px',
+                marginBottom: '18px'
+              }
+            }, [
+              summaryCard('Total SO', Number(summary.total_so || 0), '#1d4ed8', '#dbeafe'),
+              summaryCard('Menunggu Validasi', Number(summary.menunggu_validasi || 0), '#b45309', '#fef3c7'),
+              summaryCard('WO Baru', Number(summary.wo_baru || 0), '#7c3aed', '#ede9fe'),
+              summaryCard('WO Proses', Number(summary.wo_proses || 0), '#0f766e', '#ccfbf1'),
+              summaryCard('Aktivasi', Number(summary.aktivasi || 0), '#16a34a', '#dcfce7'),
+              summaryCard('Reject', Number(summary.reject || 0), '#dc2626', '#fee2e2')
+            ]),
+            h('div', { style: { marginBottom: '12px', fontSize: '12px', color: '#64748b' } }, metaText),
+            h('div', { style: { overflow: 'auto', maxHeight: '520px' } }, [
+              h('table', { className: 'table' }, [
+                h('thead', null, h('tr', null, ['No', 'Marketing', 'Total SO', 'Menunggu Validasi', 'WO Baru', 'WO Proses', 'Aktivasi', 'Reject', 'Conversion'].map((label) => h('th', { key: label }, label)))),
+                h('tbody', null, state.rows.length
+                  ? state.rows.map((row, index) => h('tr', { key: `${row.marketing_id || index}` }, [
+                      h('td', { style: { textAlign: 'center', padding: '12px' } }, String(index + 1)),
+                      h('td', { style: { padding: '12px', fontWeight: '700' } }, row.nama_marketing || '-'),
+                      h('td', { style: { textAlign: 'center', padding: '12px' } }, String(Number(row.total_so || 0))),
+                      h('td', { style: { textAlign: 'center', padding: '12px' } }, String(Number(row.menunggu_validasi || 0))),
+                      h('td', { style: { textAlign: 'center', padding: '12px' } }, String(Number(row.wo_baru || 0))),
+                      h('td', { style: { textAlign: 'center', padding: '12px' } }, String(Number(row.wo_proses || 0))),
+                      h('td', { style: { textAlign: 'center', padding: '12px', color: '#16a34a', fontWeight: '700' } }, String(Number(row.aktivasi || 0))),
+                      h('td', { style: { textAlign: 'center', padding: '12px', color: '#dc2626', fontWeight: '700' } }, String(Number(row.reject || 0))),
+                      h('td', { style: { textAlign: 'center', padding: '12px' } }, toPercent(row.conversion_rate))
+                    ]))
+                  : [h('tr', { key: 'empty' }, [h('td', { colSpan: 9, style: { textAlign: 'center', padding: '40px' } }, 'Belum ada data untuk filter ini.')])])
+              ])
+            ])
+          ])
+    ])
+  ]);
+}

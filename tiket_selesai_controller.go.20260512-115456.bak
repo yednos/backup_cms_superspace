@@ -1,0 +1,259 @@
+package controllers
+
+import (
+	"context"
+	"crypto/md5"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strings"
+
+	"superspace/rest-api-go/models"
+	"superspace/rest-api-go/utils"
+)
+
+type TiketSelesaiController struct {
+	App *models.AppContext
+}
+
+func NewTiketSelesaiController(app *models.AppContext) *TiketSelesaiController {
+	return &TiketSelesaiController{App: app}
+}
+
+func (c *TiketSelesaiController) List(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		utils.Error(w, http.StatusMethodNotAllowed, "Method tidak diizinkan", nil)
+		return
+	}
+	user := utils.CurrentUser(r)
+	if user == nil || user.ID <= 0 {
+		utils.Error(w, http.StatusUnauthorized, "Token login tidak valid", nil)
+		return
+	}
+	if err := utils.RequireAccessKey(r.Context(), c.App.DB, user, "page.tiket-selesai"); err != nil {
+		utils.Error(w, http.StatusForbidden, err.Error(), nil)
+		return
+	}
+	if err := utils.EnsureTicketTable(r.Context(), c.App.DB); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal menyiapkan tabel tiket", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+
+	helper := NewTiketBaruController(c.App)
+	page := maxInt(1, parseInt(r.URL.Query().Get("page"), 1))
+	limit := maxInt(1, parseInt(r.URL.Query().Get("limit"), 10))
+	search := strings.TrimSpace(r.URL.Query().Get("search"))
+	kategori := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("kategori")))
+	offset := (page - 1) * limit
+
+	where, args, err := c.buildTiketSelesaiWhere(r.Context(), user, search, kategori)
+	if err != nil {
+		utils.Error(w, http.StatusForbidden, err.Error(), nil)
+		return
+	}
+	whereSQL := "WHERE " + strings.Join(where, " AND ")
+
+	versionSQL := `
+		SELECT
+			t.id_tiket,
+			t.status_tiket,
+			COALESCE(t.approval_status, '') AS approval_status,
+			COALESCE(t.teknisi_id, '') AS teknisi_id,
+			COALESCE(t.teknisi_nama, '') AS teknisi_nama,
+			COALESCE(t.tanggal_proses, '') AS tanggal_proses,
+			COALESCE(t.tanggal_selesai, '') AS tanggal_selesai,
+			COALESCE(r.status_psb, '') AS status_psb,
+			COALESCE(r.eviden_redaman, '') AS eviden_redaman,
+			COALESCE(r.eviden_speedtest, '') AS eviden_speedtest,
+			COALESCE(r.eviden_labelodp, '') AS eviden_labelodp
+		FROM tb_tiket t
+		LEFT JOIN tb_pelanggan r
+			ON CONVERT(r.id_pelanggan USING utf8mb4) COLLATE utf8mb4_unicode_ci
+			 = CONVERT(t.id_pelanggan USING utf8mb4) COLLATE utf8mb4_unicode_ci
+		LEFT JOIN tb_pelanggan_corporate c
+			ON CONVERT(c.id_pelanggan USING utf8mb4) COLLATE utf8mb4_unicode_ci
+			 = CONVERT(t.id_pelanggan USING utf8mb4) COLLATE utf8mb4_unicode_ci
+		` + whereSQL + `
+		ORDER BY COALESCE(t.tanggal_selesai, t.tanggal_proses, t.tanggal_buat) DESC, t.id_tiket DESC
+	`
+	versionRows, err := helper.queryRowsAsMaps(r.Context(), versionSQL, args...)
+	if err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal membaca versi list WO Selesai", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	versionBytes, _ := json.Marshal(versionRows)
+	versionHash := md5.Sum(versionBytes)
+	listVersion := fmt.Sprintf("%d:%s", len(versionRows), hex.EncodeToString(versionHash[:]))
+
+	countSQL := `
+		SELECT COUNT(*) AS total
+		FROM tb_tiket t
+		LEFT JOIN tb_pelanggan r
+			ON CONVERT(r.id_pelanggan USING utf8mb4) COLLATE utf8mb4_unicode_ci
+			 = CONVERT(t.id_pelanggan USING utf8mb4) COLLATE utf8mb4_unicode_ci
+		LEFT JOIN tb_pelanggan_corporate c
+			ON CONVERT(c.id_pelanggan USING utf8mb4) COLLATE utf8mb4_unicode_ci
+			 = CONVERT(t.id_pelanggan USING utf8mb4) COLLATE utf8mb4_unicode_ci
+		` + whereSQL
+	var totalData int
+	if err := c.App.DB.QueryRowContext(r.Context(), countSQL, args...).Scan(&totalData); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal menghitung data WO Selesai", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+	totalPage := 1
+	if totalData > 0 {
+		totalPage = (totalData + limit - 1) / limit
+	}
+
+	if strings.TrimSpace(r.URL.Query().Get("version_only")) == "1" {
+		utils.Success(w, "Versi list WO Selesai", map[string]interface{}{
+			"totalData":   totalData,
+			"totalPage":   totalPage,
+			"listVersion": listVersion,
+		})
+		return
+	}
+
+	listSQL := `
+		SELECT
+			t.id_tiket AS id_keluhan,
+			t.id_tiket,
+			t.nomor_tiket,
+			t.id_pelanggan,
+			t.kategori_tiket,
+			t.referensi_id,
+			t.judul_tiket AS judul_keluhan,
+			t.isi_tiket AS isi_keluhan,
+			t.gambar,
+			t.masalah,
+			t.penanganan,
+			t.approval_status,
+			t.approval_by,
+			t.approval_at,
+			t.no_wa,
+			'selesai' AS status_keluhan,
+			t.teknisi_id,
+			t.teknisi_nama,
+			t.tanggal_proses,
+			t.tanggal_selesai,
+			t.tanggal_buat AS tanggal,
+			COALESCE(r.status_psb, '') AS status_psb,
+			COALESCE(r.teknisi_penarikan, '') AS teknisi_penarikan,
+			COALESCE(r.mikrotik, '') AS mikrotik_id,
+			COALESCE(r.profil, '') AS profil_id,
+			COALESCE(r.sn_onu, '') AS sn_onu,
+			COALESCE(r.onu_id, '') AS onu_id,
+			COALESCE(r.eviden_redaman, '') AS eviden_redaman,
+			COALESCE(r.eviden_speedtest, '') AS eviden_speedtest,
+			COALESCE(r.eviden_labelodp, '') AS eviden_labelodp,
+			COALESCE(r.nama_pelanggan, c.nama_pelanggan, t.nama_pelapor) AS nama_pelanggan,
+			COALESCE(cb.nama_cabang, t.cabang) AS nama_cabang,
+			COALESCE(pr.nama_perusahaan, t.perusahaan) AS nama_perusahaan
+		FROM tb_tiket t
+		LEFT JOIN tb_pelanggan r
+			ON CONVERT(r.id_pelanggan USING utf8mb4) COLLATE utf8mb4_unicode_ci
+			 = CONVERT(t.id_pelanggan USING utf8mb4) COLLATE utf8mb4_unicode_ci
+		LEFT JOIN tb_pelanggan_corporate c
+			ON CONVERT(c.id_pelanggan USING utf8mb4) COLLATE utf8mb4_unicode_ci
+			 = CONVERT(t.id_pelanggan USING utf8mb4) COLLATE utf8mb4_unicode_ci
+		LEFT JOIN tb_cabang cb ON cb.id_cabang = CONVERT(t.cabang USING utf8mb4) COLLATE utf8mb4_unicode_ci
+		LEFT JOIN tb_profile pr ON pr.id_profile = CONVERT(t.perusahaan USING utf8mb4)
+		` + whereSQL + `
+		ORDER BY COALESCE(t.tanggal_selesai, t.tanggal_proses, t.tanggal_buat) DESC, t.id_tiket DESC
+		LIMIT ? OFFSET ?
+	`
+	listArgs := append(append([]interface{}{}, args...), limit, offset)
+	rows, err := helper.queryRowsAsMaps(r.Context(), listSQL, listArgs...)
+	if err != nil {
+		utils.Error(w, http.StatusInternalServerError, "Gagal mengambil daftar WO Selesai", map[string]interface{}{"detail": err.Error()})
+		return
+	}
+
+	for _, row := range rows {
+		row["tanggal"] = formatDateTimeLegacy(asString(row["tanggal"]))
+		row["tanggal_proses"] = formatDateTimeLegacy(asString(row["tanggal_proses"]))
+		row["tanggal_selesai"] = formatDateTimeLegacy(asString(row["tanggal_selesai"]))
+		row["can_detail"] = true
+	}
+
+	utils.Success(w, "Daftar WO Selesai", map[string]interface{}{
+		"data":         rows,
+		"page":         page,
+		"limit":        limit,
+		"listVersion":  listVersion,
+		"kategoriList": []map[string]interface{}{{"id": "gangguan", "nama": "Gangguan"}, {"id": "ikr", "nama": "IKR"}, {"id": "corporate", "nama": "Corporate"}, {"id": "lainnya", "nama": "Lainnya"}},
+		"totalData":    totalData,
+		"totalPage":    totalPage,
+	})
+}
+
+func (c *TiketSelesaiController) Detail(w http.ResponseWriter, r *http.Request) {
+	helper := NewTiketBaruController(c.App)
+	cloned := r.Clone(r.Context())
+	cloned.URL.Path = strings.Replace(r.URL.Path, "/api/v1/tiket-selesai/", "/api/v1/tiket-baru/", 1)
+	helper.Detail(w, cloned)
+}
+
+func (c *TiketSelesaiController) buildTiketSelesaiWhere(ctx context.Context, user *models.User, search string, kategori string) ([]string, []interface{}, error) {
+	where := []string{
+		"COALESCE(t.na, '0') = '0'",
+		"t.status_tiket = 'selesai'",
+	}
+	args := make([]interface{}, 0)
+	scope := normalizeScope(utils.CurrentScope(ctx, c.App.DB, user, "wo_selesai"))
+	if scope == "none" {
+		where = append(where, "1 = 0")
+	}
+
+	companyID := strings.TrimSpace(user.Perusahaan)
+	if companyID != "" {
+		where = append(where, "t.perusahaan = ?")
+		args = append(args, companyID)
+	}
+
+	branchIDs, allBranches := salesScopeBranchAccess(user, scope)
+	if !allBranches {
+		if len(branchIDs) == 0 {
+			where = append(where, "(t.kategori_tiket = 'lainnya' AND (t.cabang IS NULL OR TRIM(t.cabang) = ''))")
+		} else {
+			placeholders := make([]string, 0, len(branchIDs))
+			for _, id := range branchIDs {
+				placeholders = append(placeholders, "?")
+				args = append(args, fmt.Sprintf("%d", id))
+			}
+			where = append(where, `(CONVERT(t.cabang USING utf8mb4) COLLATE utf8mb4_unicode_ci IN (`+strings.Join(placeholders, ",")+`) OR (t.kategori_tiket = 'lainnya' AND (t.cabang IS NULL OR TRIM(t.cabang) = '')) )`)
+		}
+	}
+
+	if search != "" {
+		like := "%" + search + "%"
+		where = append(where, `(
+			CONVERT(COALESCE(t.nomor_tiket, '') USING utf8mb4) COLLATE utf8mb4_unicode_ci LIKE CONVERT(? USING utf8mb4) COLLATE utf8mb4_unicode_ci
+			OR CONVERT(COALESCE(t.id_pelanggan, '') USING utf8mb4) COLLATE utf8mb4_unicode_ci LIKE CONVERT(? USING utf8mb4) COLLATE utf8mb4_unicode_ci
+			OR CONVERT(COALESCE(t.judul_tiket, '') USING utf8mb4) COLLATE utf8mb4_unicode_ci LIKE CONVERT(? USING utf8mb4) COLLATE utf8mb4_unicode_ci
+			OR CONVERT(COALESCE(t.isi_tiket, '') USING utf8mb4) COLLATE utf8mb4_unicode_ci LIKE CONVERT(? USING utf8mb4) COLLATE utf8mb4_unicode_ci
+			OR CONVERT(COALESCE(r.nama_pelanggan, c.nama_pelanggan, t.nama_pelapor, '') USING utf8mb4) COLLATE utf8mb4_unicode_ci LIKE CONVERT(? USING utf8mb4) COLLATE utf8mb4_unicode_ci
+			OR CONVERT(COALESCE(t.teknisi_nama, '') USING utf8mb4) COLLATE utf8mb4_unicode_ci LIKE CONVERT(? USING utf8mb4) COLLATE utf8mb4_unicode_ci
+		)`)
+		args = append(args, like, like, like, like, like, like)
+	}
+
+	if kategori != "" && containsTicketString([]string{"gangguan", "ikr", "corporate", "lainnya"}, kategori) {
+		where = append(where, "t.kategori_tiket = ?")
+		args = append(args, kategori)
+	}
+
+	if scope == "own_marketing" {
+		where = append(where, `COALESCE(
+			CONVERT(r.marketing USING utf8mb4) COLLATE utf8mb4_unicode_ci,
+			CONVERT(c.marketing_id USING utf8mb4) COLLATE utf8mb4_unicode_ci
+		) = CONVERT(? USING utf8mb4) COLLATE utf8mb4_unicode_ci`)
+		args = append(args, fmt.Sprintf("%d", user.ID))
+	}
+	if scope == "own_teknisi" {
+		where = append(where, "(t.teknisi_id IS NULL OR TRIM(t.teknisi_id) = '' OR t.teknisi_id = '0' OR t.teknisi_id = ?)")
+		args = append(args, fmt.Sprintf("%d", user.ID))
+	}
+	return where, args, nil
+}

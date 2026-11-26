@@ -1,0 +1,148 @@
+export function getPageSpec(title, sub) {
+  const baseSpecs = {
+    'Sales Order': {
+      stats: [['Draft SO', '128', 'Mock data'], ['Butuh Validasi', '24', 'Menunggu admin'], ['Cabang Aktif', '6', 'Filter cabang'], ['API Create', 'Ready', 'Endpoint tersedia']],
+      filters: ['Cari nama / ID', 'Cabang', 'Marketing', 'View Data'],
+      tableTitle: 'Daftar Sales Order',
+      tableSub: 'Rancangan list utama seperti sistem sekarang',
+      columns: ['No', 'Cabang', 'Nama Pelanggan', 'Paket', 'Marketing', 'Status', 'Aksi'],
+      rows: [['1', 'Bogor', 'Ahmad Fauzi', '100 Mbps', 'Rina', 'Baru', 'Detail'], ['2', 'Bandung', 'Budi Saputra', '50 Mbps', 'Asep', 'Validasi', 'Proses']],
+      sideTitle: 'Panel Detail SO',
+      sideSub: 'Area samping untuk form dan aksi detail',
+      notes: ['Header pelanggan + koordinat.', 'Foto KTP dan bangunan.', 'Tombol validasi, reject, proses.']
+    },
+    'Sales Order Reject': {
+      stats: [['SO Reject', '18', 'Mock data'], ['Cabang', '4', 'Ada filter'], ['Alasan Top', 'ODP Penuh', 'Contoh insight'], ['API List', 'Ready', 'List + detail']],
+      filters: ['Cari nama / ID', 'Cabang', 'Marketing', 'Periode'],
+      tableTitle: 'Daftar Sales Order Reject',
+      tableSub: 'Arsip SO yang ditolak beserta alasan',
+      columns: ['No', 'Tanggal', 'Nama Pelanggan', 'Cabang', 'Marketing', 'Alasan', 'Aksi'],
+      rows: [['1', '2026-04-16', 'Fajar Hidayat', 'Bogor', 'Rina', 'ODP penuh', 'Detail'], ['2', '2026-04-15', 'Nina Sari', 'Depok', 'Budi', 'Alamat tidak sesuai', 'Detail']],
+      sideTitle: 'Insight Reject',
+      sideSub: 'Ringkasan alasan dan tindak lanjut',
+      notes: ['Top alasan reject.', 'Distribusi per cabang.', 'Rekomendasi follow up marketing.']
+    },
+    'WO Baru': {
+      stats: [['WO Baru', '39', 'Siap assign'], ['Teknisi Siap', '12', 'Mock data'], ['Prioritas', '8', 'Perlu cepat'], ['API Work Order', 'Ready', 'List detail tersedia']],
+      filters: ['Cari pelanggan', 'Cabang', 'Teknisi', 'Tanggal'],
+      tableTitle: 'Daftar WO Baru',
+      tableSub: 'Pekerjaan baru yang belum mulai diproses',
+      columns: ['No', 'Pelanggan', 'Cabang', 'ODP', 'Paket', 'Tanggal WO', 'Aksi'],
+      rows: [['1', 'Rama Wijaya', 'Bogor', 'ODP-09', '100 Mbps', '2026-04-16', 'Assign'], ['2', 'Siti Nur', 'Depok', 'ODP-03', '30 Mbps', '2026-04-16', 'Detail']],
+      sideTitle: 'Panel Assign',
+      sideSub: 'Area untuk teknisi dan jadwal',
+      notes: ['Dropdown teknisi.', 'Tanggal penugasan.', 'Catatan lapangan awal.']
+    },
+    'WO Proses': {
+      stats: [['WO Proses', '52', 'Sedang berjalan'], ['Butuh Eviden', '14', 'Belum lengkap'], ['Push OLT', '9', 'Siap eksekusi'], ['Approval', '11', 'Menunggu']],
+      filters: ['Cari pelanggan', 'Cabang', 'Teknisi', 'Status Eviden'],
+      tableTitle: 'Daftar WO Proses',
+      tableSub: 'Pekerjaan aktif untuk teknisi dan NOC',
+      columns: ['No', 'Pelanggan', 'Teknisi', 'Cabang', 'SN ONT', 'Status', 'Aksi'],
+      rows: [['1', 'Agus Pratama', 'Dian', 'Bogor', 'ZTEG1234', 'Aktivasi', 'Eviden'], ['2', 'Maya Putri', 'Rudi', 'Bandung', 'FHTT9988', 'Push OLT', 'Preview']],
+      sideTitle: 'Panel Eviden',
+      sideSub: 'Tempat upload dan review data teknis',
+      notes: ['Upload redaman, speedtest, label ODP.', 'Preview push OLT.', 'Approve akhir.']
+    },
+    'WO Selesai': {
+      stats: [['WO Selesai', '410', 'Arsip mock'], ['Bulan Ini', '63', 'Mock data'], ['Terverifikasi', '58', 'Sudah approve'], ['Revisi', '5', 'Perlu cek ulang']],
+      filters: ['Cari pelanggan', 'Cabang', 'Teknisi', 'Periode'],
+      tableTitle: 'Arsip WO Selesai',
+      tableSub: 'Histori pekerjaan yang sudah ditutup',
+      columns: ['No', 'Tanggal', 'Pelanggan', 'Teknisi', 'Cabang', 'Status', 'Aksi'],
+      rows: [['1', '2026-04-15', 'Reza Pahlevi', 'Dian', 'Bogor', 'Approve', 'Detail'], ['2', '2026-04-14', 'Nadia Lestari', 'Rudi', 'Depok', 'Selesai', 'Detail']],
+      sideTitle: 'Panel Histori',
+      sideSub: 'Tempat lihat eviden dan log pekerjaan',
+      notes: ['Lampiran eviden final.', 'Catatan approval.', 'Log perubahan teknis.']
+    },
+    'Tagihan Pel. Retail': {
+      stats: [['Tagihan', '1.284', 'Mock data'], ['Belum Lunas', '217', 'Perlu follow up'], ['Reminder', '83', 'Hari ini'], ['API Billing', 'Ready', 'Retail lengkap']],
+      filters: ['Cari nama / PPPoE', 'Cabang', 'Bulan', 'Status', 'Marketing'],
+      tableTitle: 'Tagihan Pelanggan Retail',
+      tableSub: 'Rancangan billing retail lengkap dengan aksi',
+      columns: ['No', 'Invoice', 'Pelanggan', 'Cabang', 'Paket', 'Sisa', 'Status', 'Aksi'],
+      rows: [['1', 'INV-0001', 'Fikri Ramadhan', 'Bogor', '100 Mbps', '150.000', 'Belum', 'Bayar'], ['2', 'INV-0002', 'Lina Marlina', 'Depok', '50 Mbps', '0', 'Lunas', 'Detail']],
+      sideTitle: 'Panel Billing Retail',
+      sideSub: 'Area untuk pembayaran dan reminder',
+      notes: ['Modal bayar tunai / transfer.', 'Tombol kirim reminder.', 'Aksi isolir dan unisolir.']
+    },
+    'Tagihan Pel. Corporate': {
+      stats: [['Invoice Corporate', '94', 'Mock data'], ['Outstanding', '21', 'Belum lunas'], ['Perusahaan', '17', 'Akun aktif'], ['API Corporate', 'Ready', 'List + pay + invoice']],
+      filters: ['Cari invoice / pelanggan', 'Cabang', 'Bulan', 'Status'],
+      tableTitle: 'Tagihan Pelanggan Corporate',
+      tableSub: 'Rancangan list invoice dan pembayaran corporate',
+      columns: ['No', 'Invoice', 'Pelanggan', 'Cabang', 'Periode', 'Nominal', 'Status', 'Aksi'],
+      rows: [['1', 'INV-CP-001', 'PT Maju Jaya', 'Bogor', '042026', '2.500.000', 'Belum', 'Bayar'], ['2', 'INV-CP-002', 'CV Nusa Data', 'Depok', '042026', '1.900.000', 'Lunas', 'Print']],
+      sideTitle: 'Panel Corporate',
+      sideSub: 'Tempat opsi bank dan generate invoice',
+      notes: ['Payment options bank.', 'Generate invoice corporate.', 'Histori pembayaran corporate.']
+    },
+    'Transaksi Keuangan': {
+      stats: [['Pemasukan', '326', 'Mock data'], ['Pengeluaran', '118', 'Mock data'], ['Manual', '67', 'Input user'], ['Posting Tagihan', '259', 'Auto flow']],
+      filters: ['Cari deskripsi', 'Periode', 'Akun', 'Sumber'],
+      tableTitle: 'Transaksi Keuangan',
+      tableSub: 'Rancangan buku transaksi untuk pemasukan dan pengeluaran',
+      columns: ['No', 'Tanggal', 'No Bukti', 'Akun', 'Jenis', 'Nominal', 'Sumber', 'Aksi'],
+      rows: [['1', '2026-04-16', 'TRX-001', 'Kas', 'Pemasukan', '350.000', 'Tagihan', 'Detail'], ['2', '2026-04-16', 'TRX-002', 'Bank', 'Pengeluaran', '120.000', 'Manual', 'Edit']],
+      sideTitle: 'Panel Transaksi',
+      sideSub: 'Tempat input dan detail transaksi',
+      notes: ['Form transaksi manual.', 'Detail posting dari tagihan.', 'Filter per akun dan sumber.']
+    }
+  };
+
+  const monitoringTitles = ['Status Pelanggan', 'PPPoE Aktif', 'Status ONT'];
+  const reportTitles = ['Laporan Laba Rugi', 'Laporan Arus Kas', 'Laporan Perubahan Ekuitas', 'Laporan Keuangan', 'Daftar Akun'];
+  const analyticsTitles = ['Performa Marketing Individu', 'Performa Group Marketing', 'Produktivitas Teknisi', 'Funnel Sales Order', 'Piutang Pelanggan', 'Churn / Dismantle', 'Pertumbuhan Pelanggan', 'Komposisi Paket', 'ODP Occupancy'];
+
+  if (baseSpecs[title]) return baseSpecs[title];
+  if (monitoringTitles.includes(title)) {
+    return {
+      stats: [['Data Aktif', '742', 'Mock data'], ['Realtime', 'Online', 'Contoh status'], ['Filter', 'Cabang', 'Rencana cepat'], ['Integrasi', 'API', 'Siap nanti']],
+      filters: ['Cari pelanggan', 'Cabang', 'OLT / Router', 'View Data'],
+      tableTitle: title,
+      tableSub: sub,
+      columns: ['No', 'Pelanggan', 'Cabang', 'Perangkat', 'Status', 'Keterangan', 'Aksi'],
+      rows: [['1', 'Ahmad Setiawan', 'Bogor', 'Mikrotik-01', 'Online', 'Signal normal', 'Detail'], ['2', 'Putri Aulia', 'Depok', 'OLT-02', 'Warning', 'Perlu cek', 'Detail']],
+      sideTitle: 'Panel Monitoring',
+      sideSub: 'Tempat detail live status dan tindakan cepat',
+      notes: ['Summary realtime.', 'Detail perangkat.', 'Aksi teknis ringan.']
+    };
+  }
+  if (reportTitles.includes(title)) {
+    return {
+      stats: [['Periode', 'April 2026', 'Mock'], ['Cabang', 'Semua', 'Default'], ['Export', 'Ready UI', 'Belum konek'], ['Sumber', 'API', 'Tahap berikut']],
+      filters: ['Periode', 'Cabang', 'Kategori', 'Export'],
+      tableTitle: title,
+      tableSub: 'Rancangan laporan statis untuk persiapan migrasi data',
+      columns: ['No', 'Kategori', 'Subkategori', 'Nilai', 'Persentase'],
+      rows: [['1', 'Pendapatan', 'Retail', '125.000.000', '56%'], ['2', 'Pendapatan', 'Corporate', '98.000.000', '44%']],
+      sideTitle: 'Panel Laporan',
+      sideSub: 'Area untuk chart, insight, dan export',
+      notes: ['Grafik periode.', 'Kartu summary.', 'Tombol export PDF/Excel.']
+    };
+  }
+  if (analyticsTitles.includes(title)) {
+    return {
+      stats: [['Periode', '30 Hari', 'Mock'], ['Insight', '6', 'Siap diringkas'], ['Chart', '2', 'Placeholder'], ['Arah', 'API', 'Tahap nanti']],
+      filters: ['Periode', 'Cabang', 'Marketing', 'Bandingkan'],
+      tableTitle: title,
+      tableSub: 'Rancangan analitik statis untuk membaca tren dan performa',
+      columns: ['No', 'Dimensi', 'Nilai', 'Tren', 'Catatan'],
+      rows: [['1', 'Bogor', '142', 'Naik', 'Mock tren'], ['2', 'Depok', '119', 'Turun', 'Mock tren']],
+      sideTitle: 'Panel Insight',
+      sideSub: 'Tempat grafik, insight otomatis, dan ranking',
+      notes: ['Chart utama.', 'Ranking top performer.', 'Summary insight periodik.']
+    };
+  }
+  return {
+    stats: [['Data', '154', 'Mock data'], ['Aktif', '149', 'Digunakan'], ['Draft', '5', 'Perlu review'], ['Aksi', 'CRUD', 'UI siap']],
+    filters: ['Cari data', 'Status', 'Cabang / Grup', 'View Data'],
+    tableTitle: title,
+    tableSub: 'Rancangan master data dengan list dan form samping',
+    columns: ['No', 'Nama', 'Kode', 'Kategori', 'Status', 'Aksi'],
+    rows: [['1', title + ' A', 'KD-001', 'Utama', 'Aktif', 'Edit'], ['2', title + ' B', 'KD-002', 'Pendukung', 'Aktif', 'Detail']],
+    sideTitle: 'Form Master',
+    sideSub: 'Panel kanan untuk create dan edit data',
+    notes: ['Form tambah/edit.', 'Status aktif/nonaktif.', 'Validasi sebelum simpan.']
+  };
+}
